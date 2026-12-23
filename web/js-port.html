@@ -1,0 +1,1280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hair simulation</title>
+<meta name="claude:search" content="An interactive 3D hair simulation that runs in the browser. A mannequin head carries thousands of simulated strands; sliders change hair type, length, curl, gravity, stiffness, wind and colour while the hair moves. Dark studio look with a control panel on the left. Also known as a strand-based hair physics demo or WebGL hair experiment.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Layout: a fixed control rail on the left, the 3D stage filling the rest.
+   One visual world (a dim photo studio), so the page is dark by choice. */
+:root {
+  color-scheme: dark;
+  --stage-top: #3a424f;
+  --stage-bottom: #16181c;
+  --rail: #14161a;
+  --line: #2a2e36;
+  --ink: #e7e4de;
+  --ink-dim: #9a9ca3;
+  --accent: #dba35a;
+  --font-display: "Bricolage Grotesque", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--stage-bottom);
+  color: var(--ink);
+  font: 13px/1.35 var(--font-body);
+  display: flex;
+  overflow: hidden;
+}
+#rail {
+  width: 304px;
+  flex: none;
+  background: var(--rail);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  padding: 18px 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+#rail h1 {
+  font: 600 22px/1.1 var(--font-display);
+  margin: 0;
+  text-wrap: balance;
+}
+#rail p.lede { margin: 6px 0 0; color: var(--ink-dim); }
+section { display: flex; flex-direction: column; gap: 7px; }
+section h2 {
+  font: 500 11px/1 var(--font-mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  margin: 0 0 2px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--line);
+}
+.row {
+  display: grid;
+  grid-template-columns: 96px 1fr 62px;
+  align-items: center;
+  gap: 8px;
+}
+.row label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row output {
+  font: 400 12px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-dim);
+  text-align: right;
+  white-space: nowrap;
+}
+input[type=range] { width: 100%; min-width: 0; margin: 0; accent-color: var(--accent); height: 18px; }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; }
+button {
+  font: 500 12.5px var(--font-body);
+  color: var(--ink);
+  background: #22262d;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 7px 4px;
+  cursor: pointer;
+}
+button:hover { background: #2b3038; }
+button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #1c1408; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.swatches { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 5px; }
+.swatches button { height: 26px; padding: 0; border: 2px solid transparent; }
+.swatches button[aria-pressed=true] { border-color: var(--ink); }
+#stage { position: relative; flex: 1; min-width: 0; background: linear-gradient(var(--stage-top), var(--stage-bottom)); }
+canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+canvas:active { cursor: grabbing; }
+.overlay {
+  position: absolute;
+  font: 400 11.5px var(--font-mono);
+  color: var(--ink-dim);
+  pointer-events: none;
+  padding: 10px 14px;
+}
+#stats { top: 0; right: 0; font-variant-numeric: tabular-nums; }
+#help { bottom: 0; right: 0; left: 0; text-align: right; }
+#error { inset: 0; display: none; place-items: center; text-align: center; font: 15px var(--font-body); color: var(--ink); pointer-events: auto; }
+@media (max-width: 760px) {
+  body { flex-direction: column-reverse; }
+  #rail { width: auto; flex: 1; min-height: 0; border-right: 0; border-top: 1px solid var(--line); }
+  #stage { flex: none; height: 52%; }
+  #help { display: none; }
+}
+</style>
+</head>
+<body>
+<aside id="rail">
+  <header>
+    <h1>Hair simulation</h1>
+    <p class="lede">Every strand is simulated. Change the hair, then turn the head or add wind to watch it move.</p>
+  </header>
+  <div id="controls"></div>
+</aside>
+<main id="stage">
+  <canvas id="gl"></canvas>
+  <div class="overlay" id="stats"></div>
+  <div class="overlay" id="help">Drag: orbit · Scroll or pinch: zoom · Right-drag or Shift-drag: move the head · Space: pause · R: reset</div>
+  <div class="overlay" id="error">This page needs WebGL 2, which this browser or device does not provide.</div>
+</main>
+
+<!-- Settings, mannequin and physics. This block also runs inside the physics workers. -->
+<script id="sim-src">
+"use strict";
+// =====================================================================
+// Settings
+// =====================================================================
+const DEFAULTS = {
+  type: 1, lengthCm: 30, lengthVar: 0.25, curlRadiusMm: 9, curlPitchMm: 75, frizz: 0.25, comb: 0.8,
+  strands: 2500, points: 16,   // adjusted at start-up to suit the device
+  gravity: 9.81, stiffness: 0.6, hold: 0.25, airDrag: 1.5, cohesion: 0.25, volume: 0.35,
+  windSpeed: 0, windDirDeg: 90, turbulence: 0.5,
+  motion: 0, motionSpeed: 1,
+  color: 1, thicknessMm: 0.9, shine: 0.6,
+};
+const SUBSTEPS = 3, ITERATIONS = 2;   // physics substeps per frame, constraint iterations per substep
+// Typical shape and stiffness for each hair type; applied when the type is switched.
+const TYPE_PRESETS = [
+  { curlRadiusMm: 0, curlPitchMm: 60, frizz: 0.10, stiffness: 0.20, hold: 0.25 },   // straight
+  { curlRadiusMm: 9, curlPitchMm: 75, frizz: 0.25, stiffness: 0.60, hold: 0.25 },   // wavy
+  { curlRadiusMm: 11, curlPitchMm: 34, frizz: 0.35, stiffness: 0.70, hold: 0.30 },  // curly
+  { curlRadiusMm: 5, curlPitchMm: 11, frizz: 0.70, stiffness: 0.85, hold: 0.50 },   // coily
+];
+const HAIR_COLORS = [   // linear RGB
+  [0.012, 0.011, 0.011], [0.10, 0.055, 0.03], [0.58, 0.40, 0.19], [0.40, 0.10, 0.03],
+  [0.55, 0.56, 0.58], [0.75, 0.16, 0.38], [0.07, 0.22, 0.70],
+];
+const COLOR_NAMES = ["Black", "Brown", "Blonde", "Red", "Silver", "Pink", "Blue"];
+const P = Object.assign({}, DEFAULTS);
+
+// =====================================================================
+// The mannequin: simple shapes used both for drawing and for collisions.
+// Meters; +y is up, +z is where the face looks.
+// =====================================================================
+const PVX = 0, PVY = -0.13, PVZ = -0.01;              // the head turns around this point
+const CRX = 0.09, CRY = 0.115, CRZ = 0.105;           // cranium ellipsoid radii (centre at origin)
+const JAW = [0, -0.062, 0.016], JAW_R = 0.071;
+const NECK_A = [0, -0.09, -0.012], NECK_B = [0, -0.24, -0.02], NECK_R = 0.046;
+const SH_C = [0, -0.285, -0.02], SH_R = [0.21, 0.07, 0.11];
+// The same numbers as plain constants, for the collision code that runs millions of times a second.
+const JX = JAW[0], JY = JAW[1], JZ = JAW[2];
+const NAX = NECK_A[0], NAY = NECK_A[1], NAZ = NECK_A[2];
+const NDX = NECK_B[0] - NAX, NDY = NECK_B[1] - NAY, NDZ = NECK_B[2] - NAZ, ND2 = NDX * NDX + NDY * NDY + NDZ * NDZ;
+const SCX = SH_C[0], SCY = SH_C[1], SCZ = SH_C[2], SRX = SH_R[0], SRY = SH_R[1], SRZ = SH_R[2];
+
+// Rotation Ry(yaw) * Rx(pitch) as 9 numbers, column by column.
+function rotYawPitch(yaw, pitch, out) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  out[0] = cy; out[1] = 0; out[2] = -sy;
+  out[3] = sy * sp; out[4] = cp; out[5] = cy * sp;
+  out[6] = sy * cp; out[7] = -sp; out[8] = cy * cp;
+  return out;
+}
+
+// Pushes particle o of x out of the mannequin. m is a per-strand margin so strands stack in
+// layers. (hx, hy, hz) is where the centre of the head currently is.
+function collide(x, o, R, m, hx, hy, hz) {
+  let px = x[o], py = x[o + 1], pz = x[o + 2], hit = false;
+  const cx = px - hx, cy = py - hy, cz = pz - hz;
+  if (cx * cx + cy * cy + cz * cz < 0.0225) {
+    // Work in the head's own frame.
+    const dx = px - PVX, dy = py - PVY, dz = pz - PVZ;
+    let qx = PVX + R[0] * dx + R[1] * dy + R[2] * dz;
+    let qy = PVY + R[3] * dx + R[4] * dy + R[5] * dz;
+    let qz = PVZ + R[6] * dx + R[7] * dy + R[8] * dz;
+    let h = false;
+    const ux = qx / (CRX + m), uy = qy / (CRY + m), uz = qz / (CRZ + m);
+    const l2 = ux * ux + uy * uy + uz * uz;
+    if (l2 < 1 && l2 > 1e-12) {
+      const inv = 1 / Math.sqrt(l2);
+      qx = ux * inv * (CRX + m); qy = uy * inv * (CRY + m); qz = uz * inv * (CRZ + m);
+      h = true;
+    }
+    const jx = qx - JX, jy = qy - JY, jz = qz - JZ, jr = JAW_R + m;
+    const j2 = jx * jx + jy * jy + jz * jz;
+    if (j2 < jr * jr && j2 > 1e-12) {
+      const k = jr / Math.sqrt(j2);
+      qx = JX + jx * k; qy = JY + jy * k; qz = JZ + jz * k;
+      h = true;
+    }
+    if (h) {
+      const ex = qx - PVX, ey = qy - PVY, ez = qz - PVZ;
+      px = PVX + R[0] * ex + R[3] * ey + R[6] * ez;
+      py = PVY + R[1] * ex + R[4] * ey + R[7] * ez;
+      pz = PVZ + R[2] * ex + R[5] * ey + R[8] * ez;
+      hit = true;
+    }
+  }
+  if (py < -0.05 && py > -0.37) {
+    // Neck capsule.
+    let t = ((px - NAX) * NDX + (py - NAY) * NDY + (pz - NAZ) * NDZ) / ND2;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const ax = NAX + NDX * t, ay = NAY + NDY * t, az = NAZ + NDZ * t;
+    const nx = px - ax, ny = py - ay, nz = pz - az, nr = NECK_R + m;
+    const n2 = nx * nx + ny * ny + nz * nz;
+    if (n2 < nr * nr && n2 > 1e-12) {
+      const k = nr / Math.sqrt(n2);
+      px = ax + nx * k; py = ay + ny * k; pz = az + nz * k;
+      hit = true;
+    }
+    // Shoulders ellipsoid.
+    const sx = (px - SCX) / (SRX + m), sy = (py - SCY) / (SRY + m), sz = (pz - SCZ) / (SRZ + m);
+    const s2 = sx * sx + sy * sy + sz * sz;
+    if (s2 < 1 && s2 > 1e-12) {
+      const inv = 1 / Math.sqrt(s2);
+      px = SCX + sx * inv * (SRX + m); py = SCY + sy * inv * (SRY + m); pz = SCZ + sz * inv * (SRZ + m);
+      hit = true;
+    }
+  }
+  if (hit) { x[o] = px; x[o + 1] = py; x[o + 2] = pz; }
+  return hit;
+}
+
+// =====================================================================
+// Hair physics
+//
+// Every strand is a chain of particles. Each step:
+//   1. Hair-hair interaction on a voxel grid: strands share velocity with their
+//      neighbours (cohesion) and are pushed away from dense regions (volume).
+//   2. Verlet integration with gravity and wind drag.
+//   3. Position-based constraints: segment length, bending/curl springs that
+//      remember the strand's rest shape, and a pull toward the styled pose (hold).
+//   4. Collision with the head, neck and shoulders.
+// =====================================================================
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hashU(x) {
+  x ^= x >>> 16; x = Math.imul(x, 0x7feb352d);
+  x ^= x >>> 15; x = Math.imul(x, 0x846ca68b);
+  x ^= x >>> 16;
+  return x >>> 0;
+}
+// Deterministic random in [0,1) so rest shapes stay stable while sliders move.
+function hashF(a, b) { return (hashU((Math.imul(a, 0x9E3779B9) + hashU(b + 0x51ed270b)) >>> 0) >>> 8) / 16777216; }
+function smoothstep(a, b, x) { let t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+
+const G = 40;   // voxel grid resolution
+
+class HairSim {
+  constructor() {
+    this.N = 0; this.K = 0; this.time = 0; this.cell = 0.01; this.rhoRef = 1;
+    this.gridMin = [0, 0, 0];
+    this.rho = new Float32Array(G * G * G);
+    this.mx = new Float32Array(G * G * G); this.my = new Float32Array(G * G * G); this.mz = new Float32Array(G * G * G);
+    this.sigma = new Float32Array(G * G * G);   // hair length per volume * 1e-3, for the renderer
+    this.Rs = []; for (let i = 0; i < SUBSTEPS; i++) this.Rs.push(new Float32Array(9));
+  }
+
+  // (Re)creates the strands. Needed when strand or particle counts change.
+  rebuild(yaw, pitch) {
+    const N = this.N = Math.max(1, P.strands | 0), K = this.K = Math.max(4, P.points | 0);
+    const rng = mulberry32(1337);
+    this.root = new Float32Array(N * 3); this.nrm = new Float32Array(N * 3);
+    this.rnd = new Float32Array(N * 6);   // rLen, rLayer, rPhase, rShade, rA, rB
+    for (let s = 0; s < N;) {
+      // Random direction; keep it if it lies above the hairline (high on the forehead, low at the nape).
+      let x = rng() * 2 - 1, y = rng() * 2 - 1, z = rng() * 2 - 1;
+      const l2 = x * x + y * y + z * z;
+      if (l2 > 1 || l2 < 1e-4) continue;
+      const l = Math.sqrt(l2); x /= l; y /= l; z /= l;
+      if (y <= 0.2 + (z > 0 ? 0.62 : 0.75) * z) continue;
+      this.root[s * 3] = x * CRX; this.root[s * 3 + 1] = y * CRY; this.root[s * 3 + 2] = z * CRZ;
+      let nx = x / CRX, ny = y / CRY, nz = z / CRZ;
+      const nl = Math.hypot(nx, ny, nz);
+      this.nrm[s * 3] = nx / nl; this.nrm[s * 3 + 1] = ny / nl; this.nrm[s * 3 + 2] = nz / nl;
+      for (let k = 0; k < 6; k++) this.rnd[s * 6 + k] = rng();
+      s++;
+    }
+    // Group strands into locks: strands of one lock share wave phase and curl direction.
+    const C = Math.max(1, Math.min((N / 20) | 0, 1500));
+    this.clumpPhase = new Float32Array(C); this.clumpAngle = new Float32Array(C);
+    for (let c = 0; c < C; c++) { this.clumpPhase[c] = rng() * 6.2832; this.clumpAngle[c] = rng() * 6.2832; }
+    this.clump = new Int32Array(N);
+    const r = this.root;
+    for (let s = 0; s < N; s++) {
+      let best = 0, bd = 1e9;
+      for (let c = 0; c < C; c++) {
+        const dx = r[s * 3] - r[c * 3], dy = r[s * 3 + 1] - r[c * 3 + 1], dz = r[s * 3 + 2] - r[c * 3 + 2];
+        const d = dx * dx + dy * dy + dz * dz;
+        if (d < bd) { bd = d; best = c; }
+      }
+      this.clump[s] = best;
+    }
+    const total = N * K;
+    // Float64 on purpose: JavaScript does its arithmetic in doubles, so this avoids conversions.
+    this.pos = new Float64Array(total * 3); this.prev = new Float64Array(total * 3); this.rest = new Float64Array(total * 3);
+    this.d1 = new Float64Array(total); this.d2 = new Float64Array(total); this.d3 = new Float64Array(total);
+    this.holdW = new Float64Array(total);
+    this.updateRestShape();
+    const R = rotYawPitch(yaw, pitch, new Float32Array(9));
+    for (let i = 0; i < total; i++) {
+      const ex = this.rest[i * 3] - PVX, ey = this.rest[i * 3 + 1] - PVY, ez = this.rest[i * 3 + 2] - PVZ;
+      this.pos[i * 3] = this.prev[i * 3] = PVX + R[0] * ex + R[3] * ey + R[6] * ez;
+      this.pos[i * 3 + 1] = this.prev[i * 3 + 1] = PVY + R[1] * ex + R[4] * ey + R[7] * ez;
+      this.pos[i * 3 + 2] = this.prev[i * 3 + 2] = PVZ + R[2] * ex + R[5] * ey + R[8] * ez;
+    }
+  }
+
+  // Recomputes rest shapes only; the live hair then grows / curls into them.
+  updateRestShape() {
+    const N = this.N, K = this.K, rest = this.rest, rnd = this.rnd;
+    const L = P.lengthCm * 0.01, r0 = P.curlRadiusMm * 0.001, pitch = Math.max(P.curlPitchMm * 0.001, 1e-3);
+    const frizz = P.frizz, helix = P.type >= 2;
+    const bl = Math.hypot(0.35, 1), backY = -0.35 / bl, backZ = -1 / bl;
+    const comb = Math.min(1, Math.max(0, P.comb));
+    const hold = Math.min(1, Math.max(0, P.hold));
+    // Low hold only styles the first centimetres; high hold freezes the whole strand.
+    const holdK = hold * hold * 0.3, invReach = 1 / (0.02 + 0.5 * hold * hold * hold);
+    for (let s = 0; s < N; s++) {
+      const nx = this.nrm[s * 3], ny = this.nrm[s * 3 + 1], nz = this.nrm[s * 3 + 2];
+      const rx = this.root[s * 3], ry = this.root[s * 3 + 1], rz = this.root[s * 3 + 2];
+      const rLen = rnd[s * 6], rPhase = rnd[s * 6 + 2], rShade = rnd[s * 6 + 3], rA = rnd[s * 6 + 4], rB = rnd[s * 6 + 5];
+      // Root direction: straight out of the scalp when uncombed; combing lays it along the scalp,
+      // flowing down, back, and away from a centre parting.
+      let fx = rx >= 0 ? 0.8 : -0.8, fy = -0.6 + backY * 0.8, fz = backZ * 0.8;
+      const fd = fx * nx + fy * ny + fz * nz;
+      fx -= nx * fd; fy -= ny * fd; fz -= nz * fd;
+      let fl = Math.hypot(fx, fy, fz);
+      if (fl > 1e-4) { fx /= fl; fy /= fl; fz /= fl; } else { fx = 0; fy = backY; fz = backZ; }
+      let ax = nx * (1 - 0.8 * comb) + fx * comb, ay = ny * (1 - 0.8 * comb) + fy * comb, az = nz * (1 - 0.8 * comb) + fz * comb;
+      const al = Math.hypot(ax, ay, az); ax /= al; ay /= al; az /= al;
+      // Two directions perpendicular to the root direction, rotated per lock.
+      let ux, uy, uz;
+      if (Math.abs(ay) < 0.9) { ux = az; uy = 0; uz = -ax; } else { ux = 0; uy = az; uz = -ay; }
+      const ul = Math.hypot(ux, uy, uz); ux /= ul; uy /= ul; uz /= ul;
+      const vx0 = ay * uz - az * uy, vy0 = az * ux - ax * uz, vz0 = ax * uy - ay * ux;
+      const ang = this.clumpAngle[this.clump[s]], ca = Math.cos(ang), sa = Math.sin(ang);
+      const Ux = ux * ca + vx0 * sa, Uy = uy * ca + vy0 * sa, Uz = uz * ca + vz0 * sa;
+      const Vx = vx0 * ca - ux * sa, Vy = vy0 * ca - uy * sa, Vz = vz0 * ca - uz * sa;
+
+      const Ls = L * (1 - P.lengthVar * rLen);
+      const r = r0 * (1 + frizz * (rA - 0.5));
+      const phase = this.clumpPhase[this.clump[s]] + frizz * (rPhase - 0.5) * 6.2832;
+      const f1 = 25 + 50 * rA, f2 = 25 + 50 * rB, p1 = rPhase * 6.2832, p2 = rShade * 6.2832;
+      // A helix of radius r and pitch p advances p / sqrt((2 pi r)^2 + p^2) per unit of hair.
+      const circ = 6.2832 * r;
+      const axialRate = helix ? pitch / Math.sqrt(circ * circ + pitch * pitch) : 0.96;
+      const base = s * K;
+      for (let i = 0; i < K; i++) {
+        const arc = Ls * i / (K - 1), axl = arc * axialRate;
+        let ox = 0, oy = 0, oz = 0;
+        if (i > 1) {
+          const th = 6.2832 * axl / pitch + phase;
+          let a, b;
+          if (helix) { a = r * Math.cos(th); b = r * Math.sin(th); }
+          else { a = r * Math.sin(th); b = 0.35 * r * Math.sin(th * 0.61 + 1.7); }
+          a += Math.sin(arc * f1 + p1) * frizz * 0.006;
+          b += Math.sin(arc * f2 + p2) * frizz * 0.006;
+          const j = frizz * 0.005;
+          ox = Ux * a + Vx * b + (hashF(s, i * 3) - 0.5) * j;
+          oy = Uy * a + Vy * b + (hashF(s, i * 3 + 1) - 0.5) * j;
+          oz = Uz * a + Vz * b + (hashF(s, i * 3 + 2) - 0.5) * j;
+          const ramp = smoothstep(0, 0.03, arc);
+          ox *= ramp; oy *= ramp; oz *= ramp;
+        }
+        const o = (base + i) * 3;
+        rest[o] = rx + ax * axl + ox; rest[o + 1] = ry + ay * axl + oy; rest[o + 2] = rz + az * axl + oz;
+      }
+      for (let i = 0; i < K; i++) {
+        const o = (base + i) * 3;
+        const dist = (k) => i >= k ? Math.hypot(rest[o] - rest[o - 3 * k], rest[o + 1] - rest[o + 1 - 3 * k], rest[o + 2] - rest[o + 2 - 3 * k]) : 0;
+        this.d1[base + i] = dist(1); this.d2[base + i] = dist(2); this.d3[base + i] = dist(3);
+        const fromRoot = Math.hypot(rest[o] - rest[base * 3], rest[o + 1] - rest[base * 3 + 1], rest[o + 2] - rest[base * 3 + 2]);
+        const w = holdK * Math.exp(-fromRoot * invReach);
+        this.holdW[base + i] = w > 2e-4 ? w : 0;
+      }
+    }
+  }
+
+  buildGrid(h) {
+    const pos = this.pos, prev = this.prev, n3 = pos.length;
+    let lx = 1e9, ly = 1e9, lz = 1e9, hx = -1e9, hy = -1e9, hz = -1e9;
+    for (let i = 0; i < n3; i += 3) {
+      const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+      if (x < lx) lx = x; if (x > hx) hx = x;
+      if (y < ly) ly = y; if (y > hy) hy = y;
+      if (z < lz) lz = z; if (z > hz) hz = z;
+    }
+    const cell = this.cell = Math.max(Math.max(hx - lx, hy - ly, hz - lz) / (G - 6), 0.004);
+    const half = cell * G * 0.5;
+    const gx = this.gridMin[0] = (lx + hx) * 0.5 - half, gy = this.gridMin[1] = (ly + hy) * 0.5 - half, gz = this.gridMin[2] = (lz + hz) * 0.5 - half;
+    const rho = this.rho, mx = this.mx, my = this.my, mz = this.mz;
+    rho.fill(0); mx.fill(0); my.fill(0); mz.fill(0);
+    const invCell = 1 / cell, invH = 1 / h, K = this.K, d1 = this.d1, total = this.N * K;
+    for (let p = 0; p < total; p++) {
+      if (p % K === 0) continue;
+      const o = p * 3;
+      const fxg = (pos[o] - gx) * invCell, fyg = (pos[o + 1] - gy) * invCell, fzg = (pos[o + 2] - gz) * invCell;
+      const ix = fxg | 0, iy = fyg | 0, iz = fzg | 0;
+      if (ix < 0 || iy < 0 || iz < 0 || ix >= G - 1 || iy >= G - 1 || iz >= G - 1) continue;
+      const fx = fxg - ix, fy = fyg - iy, fz = fzg - iz, w = d1[p];
+      const vx = (pos[o] - prev[o]) * invH, vy = (pos[o + 1] - prev[o + 1]) * invH, vz = (pos[o + 2] - prev[o + 2]) * invH;
+      for (let c = 0; c < 8; c++) {
+        const ox = c & 1, oy = (c >> 1) & 1, oz = c >> 2;
+        const wt = w * (ox ? fx : 1 - fx) * (oy ? fy : 1 - fy) * (oz ? fz : 1 - fz);
+        const n = ((iz + oz) * G + iy + oy) * G + ix + ox;
+        rho[n] += wt; mx[n] += vx * wt; my[n] += vy * wt; mz[n] += vz * wt;
+      }
+    }
+    const k = 1e-3 / (cell * cell * cell), sigma = this.sigma;
+    let sum = 0, sum2 = 0;
+    for (let i = 0; i < rho.length; i++) {
+      const v = rho[i];
+      sigma[i] = Math.min(v * k, 60000); sum += v; sum2 += v * v;
+    }
+    this.rhoRef = sum > 0 ? sum2 / sum : 1;   // typical density inside the hair volume
+  }
+
+  // Advances by dt while the head rotates from (yaw0, pitch0) to (yaw1, pitch1).
+  step(dt, yaw0, pitch0, yaw1, pitch1) {
+    this.buildGrid(dt / SUBSTEPS);
+    this.simulate(dt, yaw0, pitch0, yaw1, pitch1, 0, this.N, true);
+  }
+
+  // Simulates strands [sFrom, sTo) using the grid already in this.rho / mx / my / mz.
+  // A worker calls this for its own share of the strands.
+  simulate(dt, yaw0, pitch0, yaw1, pitch1, sFrom, sTo, useGrid) {
+    const S = SUBSTEPS, h = dt / S, K = this.K;
+    for (let s = 0; s < S; s++) {
+      const a = (s + 1) / S;
+      rotYawPitch(yaw0 + (yaw1 - yaw0) * a, pitch0 + (pitch1 - pitch0) * a, this.Rs[s]);
+    }
+
+    const pos = this.pos, prev = this.prev, rest = this.rest, d1 = this.d1, d2 = this.d2, d3 = this.d3, holdW = this.holdW;
+    const rho = this.rho, gmx = this.mx, gmy = this.my, gmz = this.mz;
+    const gx = this.gridMin[0], gy = this.gridMin[1], gz = this.gridMin[2], invCell = 1 / this.cell, invH = 1 / h;
+    const fr = useGrid ? Math.min(1, Math.max(0, P.cohesion)) * 0.5 : 0, volK = useGrid ? P.volume * 0.2 : 0;
+    const gradK = 0.5 * invCell / (this.rhoRef + 1e-9);
+    const grav = -P.gravity, drag = P.airDrag;
+    const wa = P.windDirDeg * 0.0174533, wdx = Math.sin(wa), wdz = Math.cos(wa);
+    const windy = P.windSpeed > 1e-3, wSpeed = P.windSpeed, turb = P.turbulence;
+    const stiff = Math.min(1, Math.max(0, P.stiffness));
+    // Squared so the low end of the slider gives genuinely limp hair.
+    const kb2 = stiff * stiff * 0.7, kb3 = stiff * stiff * 0.5;
+    const t0 = this.time;
+
+    for (let s = sFrom; s < sTo; s++) {
+      const b = s * K * 3, bp = s * K;
+      const margin = 0.0015 + 0.004 * this.rnd[s * 6 + 1];
+
+      // --- 1. Hair-hair interaction (once per step) ---
+      if (fr > 0 || volK > 0) {
+        for (let i = 2; i < K; i++) {
+          const o = b + i * 3;
+          const fxg = (pos[o] - gx) * invCell, fyg = (pos[o + 1] - gy) * invCell, fzg = (pos[o + 2] - gz) * invCell;
+          const ix = fxg | 0, iy = fyg | 0, iz = fzg | 0;
+          if (ix < 1 || iy < 1 || iz < 1 || ix >= G - 2 || iy >= G - 2 || iz >= G - 2) continue;
+          const fx = fxg - ix, fy = fyg - iy, fz = fzg - iz;
+          let vx = (pos[o] - prev[o]) * invH, vy = (pos[o + 1] - prev[o + 1]) * invH, vz = (pos[o + 2] - prev[o + 2]) * invH;
+          let rs = 0, sx = 0, sy = 0, sz = 0;
+          for (let c = 0; c < 8; c++) {
+            const ox = c & 1, oy = (c >> 1) & 1, oz = c >> 2;
+            const wt = (ox ? fx : 1 - fx) * (oy ? fy : 1 - fy) * (oz ? fz : 1 - fz);
+            const n = ((iz + oz) * G + iy + oy) * G + ix + ox;
+            rs += rho[n] * wt; sx += gmx[n] * wt; sy += gmy[n] * wt; sz += gmz[n] * wt;
+          }
+          if (rs > 1e-9) { vx += (sx / rs - vx) * fr; vy += (sy / rs - vy) * fr; vz += (sz / rs - vz) * fr; }
+          if (volK > 0) {
+            // Density gradient relative to the typical density: the push does not depend on the
+            // strand count and fades out for stray strands instead of blowing them away.
+            const n = ((iz + (fz > 0.5 ? 1 : 0)) * G + iy + (fy > 0.5 ? 1 : 0)) * G + ix + (fx > 0.5 ? 1 : 0);
+            let ggx = (rho[n + 1] - rho[n - 1]) * gradK, ggy = (rho[n + G] - rho[n - G]) * gradK, ggz = (rho[n + G * G] - rho[n - G * G]) * gradK;
+            const gl = Math.sqrt(ggx * ggx + ggy * ggy + ggz * ggz);
+            if (gl > 60) { const q = 60 / gl; ggx *= q; ggy *= q; ggz *= q; }
+            vx -= ggx * volK * dt; vy -= ggy * volK * dt; vz -= ggz * volK * dt;
+          }
+          prev[o] = pos[o] - vx * h; prev[o + 1] = pos[o + 1] - vy * h; prev[o + 2] = pos[o + 2] - vz * h;
+        }
+      }
+
+      for (let sub = 0; sub < S; sub++) {
+        const R = this.Rs[sub], t = t0 + sub * h;
+        const hx = PVX - R[0] * PVX - R[3] * PVY - R[6] * PVZ, hy = PVY - R[1] * PVX - R[4] * PVY - R[7] * PVZ, hz = PVZ - R[2] * PVX - R[5] * PVY - R[8] * PVZ;   // head centre
+        // The first two particles are pinned to the scalp; they set the root direction.
+        for (let i = 0; i < 2; i++) {
+          const o = b + i * 3;
+          const ex = rest[o] - PVX, ey = rest[o + 1] - PVY, ez = rest[o + 2] - PVZ;
+          pos[o] = prev[o] = PVX + R[0] * ex + R[3] * ey + R[6] * ez;
+          pos[o + 1] = prev[o + 1] = PVY + R[1] * ex + R[4] * ey + R[7] * ez;
+          pos[o + 2] = prev[o + 2] = PVZ + R[2] * ex + R[5] * ey + R[8] * ez;
+        }
+
+        // --- 2. Integrate ---
+        for (let i = 2; i < K; i++) {
+          const o = b + i * 3;
+          const x = pos[o], y = pos[o + 1], z = pos[o + 2];
+          let vx = (x - prev[o]) * invH, vy = (y - prev[o + 1]) * invH, vz = (z - prev[o + 2]) * invH;
+          let ax = 0, ay = 0, az = 0;
+          if (windy) {
+            // Cheap travelling gusts: a few sines over space and time.
+            const ph = (x * wdx + z * wdz) * 9 - t * 6;
+            const n1 = Math.sin(ph + y * 5) * Math.sin(x * 7 + z * 4 + t * 2.3);
+            const n2 = Math.sin(ph * 0.63 + y * 11 + t * 3.1);
+            const along = wSpeed * (1 + turb * (0.6 * n1 + 0.4 * Math.sin(t * 1.3))), side = wSpeed * turb * 0.5 * n2;
+            ax = wdx * along + wdz * side; ay = 0.35 * side; az = wdz * along - wdx * side;
+          }
+          vx += (ax - vx) * drag * h; vy += (grav + (ay - vy) * drag) * h; vz += (az - vz) * drag * h;
+          const sp2 = vx * vx + vy * vy + vz * vz;
+          if (sp2 > 400) { const q = 20 / Math.sqrt(sp2); vx *= q; vy *= q; vz *= q; }
+          prev[o] = x; prev[o + 1] = y; prev[o + 2] = z;
+          pos[o] = x + vx * h; pos[o + 1] = y + vy * h; pos[o + 2] = z + vz * h;
+        }
+
+        // --- 3. Constraints ---
+        for (let it = 0; it <= ITERATIONS; it++) {
+          // Each pass keeps particle i at its rest distance from the particle `pass` places before it.
+          // The last iteration fixes segment length only, so hair barely stretches.
+          const lengthOnly = it >= ITERATIONS;
+          for (let pass = 1; pass <= 3; pass++) {
+            if (pass > 1 && (lengthOnly || kb2 <= 0)) break;
+            const dd = pass === 1 ? d1 : pass === 2 ? d2 : d3;
+            const k = pass === 1 ? 1 : pass === 2 ? kb2 : kb3;
+            const start = pass === 3 ? 3 : 2;
+            for (let i = start; i < K; i++) {
+              const ob = b + i * 3, oa = ob - pass * 3;
+              const dx = pos[ob] - pos[oa], dy = pos[ob + 1] - pos[oa + 1], dz = pos[ob + 2] - pos[oa + 2];
+              const l = Math.sqrt(dx * dx + dy * dy + dz * dz);
+              if (l < 1e-9) continue;
+              const c = (l - dd[bp + i]) / l * k;
+              if (i - pass < 2) {   // the other end is pinned
+                pos[ob] -= dx * c; pos[ob + 1] -= dy * c; pos[ob + 2] -= dz * c;
+              } else {
+                const hc = c * 0.5;
+                pos[oa] += dx * hc; pos[oa + 1] += dy * hc; pos[oa + 2] += dz * hc;
+                pos[ob] -= dx * hc; pos[ob + 1] -= dy * hc; pos[ob + 2] -= dz * hc;
+              }
+            }
+          }
+          if (lengthOnly) continue;
+          for (let i = 2; i < K; i++) {
+            const o = b + i * 3, w = holdW[bp + i];
+            if (w > 0) {   // pull toward the styled pose
+              const ex = rest[o] - PVX, ey = rest[o + 1] - PVY, ez = rest[o + 2] - PVZ;
+              pos[o] += (PVX + R[0] * ex + R[3] * ey + R[6] * ez - pos[o]) * w;
+              pos[o + 1] += (PVY + R[1] * ex + R[4] * ey + R[7] * ez - pos[o + 1]) * w;
+              pos[o + 2] += (PVZ + R[2] * ex + R[5] * ey + R[8] * ez - pos[o + 2]) * w;
+            }
+            if (it === ITERATIONS - 1) collide(pos, o, R, margin, hx, hy, hz);
+          }
+        }
+        // --- 4. Final collision, with friction on the skin ---
+        for (let i = 2; i < K; i++) {
+          const o = b + i * 3;
+          if (collide(pos, o, R, margin, hx, hy, hz)) {
+            prev[o] += (pos[o] - prev[o]) * 0.25; prev[o + 1] += (pos[o + 1] - prev[o + 1]) * 0.25; prev[o + 2] += (pos[o + 2] - prev[o + 2]) * 0.25;
+          }
+        }
+      }
+    }
+    this.time += dt;
+  }
+}
+
+</script>
+
+<script>
+"use strict";
+// =====================================================================
+// Renderer (WebGL 2): mannequin, hair ribbons with Kajiya-Kay style shading,
+// and soft self-shadowing ray-marched through the simulation's density grid.
+// =====================================================================
+const GLSL_HEAD = `#version 300 es
+precision highp float;
+precision highp sampler3D;
+`;
+const GLSL_COMMON = GLSL_HEAD + `
+uniform vec3 uCamPos;
+uniform vec3 uLightDir;
+uniform sampler3D uDensity;
+uniform vec3 uGridMin;
+uniform float uGridInvSize;   // 1 / (cell * G)
+uniform float uHalfTexel;     // 0.5 / G
+uniform float uShadowK;
+float dens(vec3 p) { return texture(uDensity, (p - uGridMin) * uGridInvSize + uHalfTexel).r; }
+`;
+const MESH_VS = GLSL_COMMON + `
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+uniform mat4 uViewProj; uniform mat4 uModel; uniform mat3 uNormalMat;
+out vec3 vPos; out vec3 vN;
+void main(){
+  vec4 w = uModel * vec4(aPos, 1.0);
+  vPos = w.xyz; vN = uNormalMat * aNormal;
+  gl_Position = uViewProj * w;
+}`;
+const MESH_FS = GLSL_COMMON + `
+in vec3 vPos; in vec3 vN;
+uniform vec3 uColor; uniform float uSpec;
+out vec4 o;
+void main(){
+  vec3 N = normalize(vN), V = normalize(uCamPos - vPos), L = uLightDir, H = normalize(L + V);
+  // Shadow cast by the hair: march toward the light through the density grid.
+  float tau = 0.0; const float stp = 0.012;
+  vec3 p0 = vPos + N * 0.004;
+  for (int i = 0; i < 12; ++i) tau += dens(p0 + L * ((float(i) + 0.5) * stp));
+  float shadow = exp(-tau * stp * uShadowK);
+  float ao = exp(-dens(vPos + N * 0.006) * 0.012 * uShadowK);
+  float ndl = dot(N, L);
+  float diff = clamp(ndl * 0.75 + 0.25, 0.0, 1.0);
+  vec3 key = vec3(1.0, 0.96, 0.90) * 1.15;
+  vec3 amb = mix(vec3(0.10, 0.09, 0.09), vec3(0.22, 0.25, 0.30), N.y * 0.5 + 0.5);
+  vec3 L2 = normalize(vec3(-0.6, 0.3, -0.75));
+  float rim = pow(clamp(dot(N, L2), 0.0, 1.0), 2.0) * 0.5;
+  float spec = pow(clamp(dot(N, H), 0.0, 1.0), 40.0) * uSpec * step(0.0, ndl);
+  vec3 col = uColor * (amb * ao + key * diff * shadow + vec3(0.5, 0.55, 0.7) * rim * ao) + key * spec * shadow;
+  col = 1.0 - exp(-col * 1.1);
+  o = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
+}`;
+// One instance = one ribbon segment between two consecutive spline points.
+const HAIR_VS = GLSL_COMMON + `
+layout(location=0) in vec2 aCorner;   // x: side (-1/+1), y: which end (0/1)
+layout(location=1) in vec3 aP0; layout(location=2) in vec3 aT0;
+layout(location=3) in vec3 aP1; layout(location=4) in vec3 aT1;
+layout(location=5) in vec2 aI0; layout(location=6) in vec2 aI1;   // (position along strand, random)
+uniform mat4 uViewProj; uniform float uWidth; uniform float uPxScale; uniform vec3 uHeadC;
+out vec3 vPos; out vec3 vTan; out float vT; out float vRnd; out float vShadow; out float vAO;
+void main(){
+  vPos = vec3(0.0); vTan = vec3(0.0, 1.0, 0.0); vT = 0.0; vRnd = 0.0; vShadow = 1.0; vAO = 1.0;
+  if (aI1.x < aI0.x) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }   // gap between two strands
+  float e = aCorner.y;
+  vec3 P = mix(aP0, aP1, e);
+  vec3 T = normalize(mix(aT0, aT1, e) + vec3(0.0, 1e-6, 0.0));
+  float t = mix(aI0.x, aI1.x, e);
+  float rnd = aI0.y;
+  vec3 toCam = uCamPos - P; float dist = length(toCam); toCam /= dist;
+  vec3 side = cross(T, toCam); float sl = length(side);
+  side = sl > 1e-4 ? side / sl : vec3(1.0, 0.0, 0.0);
+  float w = uWidth * mix(1.0, 0.25, smoothstep(0.75, 1.0, t));
+  w = max(w, uPxScale * dist * 0.8);   // never thinner than about a pixel
+  // Self-shadowing: optical depth toward the light, plus a short march outward for ambient light.
+  float j = fract(rnd * 7.31);
+  float tau = 0.0; const float stp = 0.010;
+  for (int i = 0; i < 12; ++i) tau += dens(P + uLightDir * ((float(i) + 0.3 + 0.7 * j) * stp));
+  vShadow = exp(-tau * stp * uShadowK);
+  vec3 outward = normalize(P - uHeadC + vec3(0.0, 0.04, 0.0));
+  float ta = 0.0;
+  for (int i = 0; i < 4; ++i) ta += dens(P + outward * ((float(i) + 0.5) * 0.012));
+  vAO = exp(-ta * 0.012 * uShadowK * 0.6);
+  P += side * (aCorner.x * 0.5 * w);
+  vPos = P; vTan = T; vT = t; vRnd = rnd;
+  gl_Position = uViewProj * vec4(P, 1.0);
+}`;
+const HAIR_FS = GLSL_COMMON + `
+in vec3 vPos; in vec3 vTan; in float vT; in float vRnd; in float vShadow; in float vAO;
+uniform vec3 uColor; uniform vec3 uHeadC; uniform float uShine;
+out vec4 o;
+float lobe(vec3 T, vec3 H, float e) { float d = dot(T, H); return pow(sqrt(max(0.0, 1.0 - d * d)), e); }
+void main(){
+  vec3 T = normalize(vTan), V = normalize(uCamPos - vPos), L = uLightDir, H = normalize(L + V);
+  vec3 N = normalize(vPos - uHeadC);   // rough "outward" direction of the hair volume
+  vec3 base = uColor * (0.7 + 0.6 * vRnd);
+  base *= mix(0.55, 1.0, smoothstep(0.0, 0.3, vT));   // darker roots
+  // Kajiya-Kay diffuse, softened by which side of the head faces the light.
+  float TL = dot(T, L);
+  float wrap = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
+  float diff = mix(0.35, 1.0, sqrt(max(0.0, 1.0 - TL * TL))) * mix(0.4, 1.0, wrap);
+  // Two highlights, shifted along the strand in opposite directions (as real hair does).
+  float sh = (vRnd - 0.5) * 0.22;
+  vec3 T1 = normalize(T + N * (-0.10 + sh)), T2 = normalize(T + N * (0.12 + sh));
+  vec3 spec = vec3(0.30) * lobe(T1, H, 140.0) + (base * 2.2 + 0.03) * lobe(T2, H, 26.0);
+  vec3 L2 = normalize(vec3(-0.6, 0.3, -0.75));
+  float TL2 = dot(T, L2);
+  float rim = sqrt(max(0.0, 1.0 - TL2 * TL2)) * clamp(dot(N, L2) * 0.5 + 0.5, 0.0, 1.0);
+  vec3 key = vec3(1.0, 0.96, 0.90) * 1.25;
+  vec3 amb = vec3(0.20, 0.23, 0.28);
+  vec3 col = base * (amb * vAO + key * diff * vShadow + vec3(0.5, 0.55, 0.7) * rim * vAO * 0.7)
+           + spec * key * (vShadow * uShine * wrap);
+  col = 1.0 - exp(-col * 1.1);
+  o = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
+}`;
+
+function normalize3(v) { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; }
+function cross3(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function mat4Mul(a, b) {
+  const r = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += a[k * 4 + row] * b[c * 4 + k];
+    r[c * 4 + row] = s;
+  }
+  return r;
+}
+function perspective(fovy, aspect, zn, zf) {
+  const f = 1 / Math.tan(fovy * 0.5), r = new Float32Array(16);
+  r[0] = f / aspect; r[5] = f; r[10] = (zf + zn) / (zn - zf); r[11] = -1; r[14] = 2 * zf * zn / (zn - zf);
+  return r;
+}
+function lookAt(eye, center) {
+  const f = normalize3([center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]]);
+  const s = normalize3(cross3(f, [0, 1, 0])), u = cross3(s, f);
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return new Float32Array([s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0, -dot(s, eye), -dot(u, eye), dot(f, eye), 1]);
+}
+
+class Renderer {
+  constructor(gl) {
+    this.gl = gl;
+    this.meshProg = this.program(MESH_VS, MESH_FS);
+    this.hairProg = this.program(HAIR_VS, HAIR_FS);
+    this.uniforms = new Map();
+    this.curN = 0; this.curK = 0; this.SUB = 3;
+    this.hairVerts = new Float32Array(0);
+
+    // Unit sphere.
+    {
+      const stacks = 40, slices = 64, v = [], idx = [];
+      for (let i = 0; i <= stacks; i++) {
+        const ph = Math.PI * i / stacks;
+        for (let j = 0; j <= slices; j++) {
+          const th = 2 * Math.PI * j / slices;
+          const p = [Math.sin(ph) * Math.cos(th), Math.cos(ph), Math.sin(ph) * Math.sin(th)];
+          v.push(...p, ...p);
+        }
+      }
+      for (let i = 0; i < stacks; i++) for (let j = 0; j < slices; j++) {
+        const a = i * (slices + 1) + j, b = a + slices + 1;
+        idx.push(a, a + 1, b, a + 1, b + 1, b);
+      }
+      this.sphere = this.mesh(v, idx);
+    }
+    // Unit cylinder along y in [0,1].
+    {
+      const slices = 48, v = [], idx = [];
+      for (let j = 0; j <= slices; j++) {
+        const th = 2 * Math.PI * j / slices, c = Math.cos(th), s = Math.sin(th);
+        v.push(c, 0, s, c, 0, s, c, 1, s, c, 0, s);
+      }
+      for (let j = 0; j < slices; j++) { const a = j * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+      this.cylinder = this.mesh(v, idx);
+    }
+
+    // Hair: a 4-vertex quad instanced once per ribbon segment.
+    this.hairVao = gl.createVertexArray();
+    gl.bindVertexArray(this.hairVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, 0, 1, 0, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    // Per spline point: position + tangent. Each instance reads point i and point i+1.
+    this.hairDyn = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.hairDyn);
+    for (let k = 0; k < 4; k++) {
+      gl.enableVertexAttribArray(1 + k);
+      gl.vertexAttribPointer(1 + k, 3, gl.FLOAT, false, 24, k * 12);
+      gl.vertexAttribDivisor(1 + k, 1);
+    }
+    this.hairInfo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.hairInfo);
+    for (let k = 0; k < 2; k++) {
+      gl.enableVertexAttribArray(5 + k);
+      gl.vertexAttribPointer(5 + k, 2, gl.FLOAT, false, 8, k * 8);
+      gl.vertexAttribDivisor(5 + k, 1);
+    }
+    gl.bindVertexArray(null);
+
+    this.densityTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_3D, this.densityTex);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, G, G, G, 0, gl.RED, gl.FLOAT, null);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_3D, k, v);
+  }
+
+  program(vsSrc, fsSrc) {
+    const gl = this.gl, p = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, vsSrc], [gl.FRAGMENT_SHADER, fsSrc]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error("Shader: " + gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error("Program: " + gl.getProgramInfoLog(p));
+    return p;
+  }
+
+  // Interleaved (position, normal) vertices plus indices.
+  mesh(v, idx) {
+    const gl = this.gl, vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+    gl.bindVertexArray(null);
+    return { vao, count: idx.length };
+  }
+
+  loc(prog, name) {
+    let m = this.uniforms.get(prog);
+    if (!m) this.uniforms.set(prog, m = {});
+    if (!(name in m)) m[name] = this.gl.getUniformLocation(prog, name);
+    return m[name];
+  }
+
+  updateHair(sim) {
+    const gl = this.gl, N = sim.N, K = sim.K, SUB = this.SUB, M = (K - 1) * SUB + 1, total = N * M;
+    if (N !== this.curN || K !== this.curK) {
+      const info = new Float32Array(total * 2);
+      for (let s = 0; s < N; s++) for (let m = 0; m < M; m++) {
+        info[(s * M + m) * 2] = m / (M - 1);
+        info[(s * M + m) * 2 + 1] = sim.rnd[s * 6 + 3];
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.hairInfo);
+      gl.bufferData(gl.ARRAY_BUFFER, info, gl.STATIC_DRAW);
+      this.hairVerts = new Float32Array(total * 6);
+      this.curN = N; this.curK = K;
+    }
+    // Smooth each strand with a Catmull-Rom spline through its particles.
+    const p = sim.pos, out = this.hairVerts;
+    let o = 0;
+    for (let s = 0; s < N; s++) {
+      const b = s * K * 3;
+      for (let j = 0; j < K - 1; j++) {
+        const i0 = b + (j > 0 ? j - 1 : 0) * 3, i1 = b + j * 3, i2 = i1 + 3, i3 = b + (j + 2 < K ? j + 2 : K - 1) * 3;
+        for (let u = 0; u < SUB; u++) {
+          const t = u / SUB, t2 = t * t, t3 = t2 * t;
+          for (let a = 0; a < 3; a++) {
+            const p0 = p[i0 + a], p1 = p[i1 + a], p2 = p[i2 + a], p3 = p[i3 + a];
+            const c1 = p2 - p0, c2 = 2 * p0 - 5 * p1 + 4 * p2 - p3, c3 = 3 * (p1 - p2) + p3 - p0;
+            out[o + a] = 0.5 * (2 * p1 + c1 * t + c2 * t2 + c3 * t3);
+            out[o + 3 + a] = c1 + 2 * c2 * t + 3 * c3 * t2;
+          }
+          o += 6;
+        }
+      }
+      const e = b + (K - 1) * 3;
+      for (let a = 0; a < 3; a++) { out[o + a] = p[e + a]; out[o + 3 + a] = p[e + a] - p[e - 3 + a]; }
+      o += 6;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.hairDyn);
+    gl.bufferData(gl.ARRAY_BUFFER, out, gl.STREAM_DRAW);
+    gl.bindTexture(gl.TEXTURE_3D, this.densityTex);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, G, G, G, gl.RED, gl.FLOAT, sim.sigma);
+    return total;
+  }
+
+  // x, y, z: scaled rotation columns; t: translation; inv: 1/scale per axis.
+  drawMesh(mesh, x, y, z, t, inv, color, spec) {
+    const gl = this.gl, p = this.meshProg;
+    gl.uniformMatrix4fv(this.loc(p, "uModel"), false, [x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, t[0], t[1], t[2], 1]);
+    const a = inv[0] * inv[0], b = inv[1] * inv[1], c = inv[2] * inv[2];
+    gl.uniformMatrix3fv(this.loc(p, "uNormalMat"), false, [x[0] * a, x[1] * a, x[2] * a, y[0] * b, y[1] * b, y[2] * b, z[0] * c, z[1] * c, z[2] * c]);
+    gl.uniform3fv(this.loc(p, "uColor"), color);
+    gl.uniform1f(this.loc(p, "uSpec"), spec);
+    gl.bindVertexArray(mesh.vao);
+    gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+  }
+
+  ellipsoid(R, withHead, c, rad, color, spec = 0.15) {
+    const I = [1, 0, 0, 0, 1, 0, 0, 0, 1], r = withHead ? R : I;
+    const t = withHead ? headToWorld(R, c) : c;
+    this.drawMesh(this.sphere, [r[0] * rad[0], r[1] * rad[0], r[2] * rad[0]], [r[3] * rad[1], r[4] * rad[1], r[5] * rad[1]],
+      [r[6] * rad[2], r[7] * rad[2], r[8] * rad[2]], t, [1 / rad[0], 1 / rad[1], 1 / rad[2]], color, spec);
+  }
+
+  draw(sim, cam, R, w, h) {
+    const gl = this.gl;
+    const totalPts = this.updateHair(sim);
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0, 0, 0, 0);   // the CSS gradient behind the canvas is the backdrop
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    const fov = 0.52;
+    const cp = Math.cos(cam.pitch);
+    const eye = [cam.target[0] + cp * Math.sin(cam.yaw) * cam.dist, cam.target[1] + Math.sin(cam.pitch) * cam.dist, cam.target[2] + cp * Math.cos(cam.yaw) * cam.dist];
+    const viewProj = mat4Mul(perspective(fov, w / h, 0.02, 20), lookAt(eye, cam.target));
+    const light = normalize3([0.5, 0.75, 0.6]);
+    const width = P.thicknessMm * 0.001;
+    // sigma is (hair length / volume) * 1e-3; times strand width gives opacity per meter.
+    const shadowK = 1e3 * width * 0.22;
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D, this.densityTex);
+    for (const p of [this.meshProg, this.hairProg]) {
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(this.loc(p, "uViewProj"), false, viewProj);
+      gl.uniform3fv(this.loc(p, "uCamPos"), eye);
+      gl.uniform3fv(this.loc(p, "uLightDir"), light);
+      gl.uniform3fv(this.loc(p, "uGridMin"), sim.gridMin);
+      gl.uniform1f(this.loc(p, "uGridInvSize"), 1 / (sim.cell * G));
+      gl.uniform1f(this.loc(p, "uHalfTexel"), 0.5 / G);
+      gl.uniform1f(this.loc(p, "uShadowK"), shadowK);
+      gl.uniform1i(this.loc(p, "uDensity"), 0);
+    }
+
+    // Mannequin.
+    gl.useProgram(this.meshProg);
+    const skin = [0.74, 0.52, 0.42], cloth = [0.20, 0.22, 0.27], dark = [0.02, 0.02, 0.025];
+    this.ellipsoid(R, true, [0, 0, 0], [CRX, CRY, CRZ], skin);
+    this.ellipsoid(R, true, JAW, [JAW_R, JAW_R, JAW_R], skin);
+    this.ellipsoid(R, true, [0, -0.03, 0.098], [0.011, 0.019, 0.017], skin);                  // nose
+    for (const sx of [-1, 1]) {
+      this.ellipsoid(R, true, [0.034 * sx, 0.002, 0.087], [0.012, 0.009, 0.012], dark, 0.9);   // eyes
+      this.ellipsoid(R, true, [0.089 * sx, -0.012, -0.004], [0.008, 0.024, 0.014], skin);      // ears
+    }
+    this.ellipsoid(R, false, SH_C, SH_R, cloth, 0.05);
+    {
+      const axis = [NECK_B[0] - NECK_A[0], NECK_B[1] - NECK_A[1], NECK_B[2] - NECK_A[2]];
+      const len = Math.hypot(...axis), y = normalize3(axis), x = normalize3(cross3(y, [0, 0, 1])), z = cross3(x, y), r = NECK_R;
+      this.drawMesh(this.cylinder, x.map(v => v * r), y.map(v => v * len), z.map(v => v * r), NECK_A, [1 / r, 1 / len, 1 / r], skin, 0.15);
+    }
+
+    // Hair.
+    const p = this.hairProg;
+    gl.useProgram(p);
+    gl.uniform1f(this.loc(p, "uWidth"), width);
+    gl.uniform1f(this.loc(p, "uPxScale"), 2 * Math.tan(fov * 0.5) / h);
+    gl.uniform3fv(this.loc(p, "uHeadC"), headToWorld(R, [0, 0, 0]));
+    gl.uniform3fv(this.loc(p, "uColor"), HAIR_COLORS[P.color]);
+    gl.uniform1f(this.loc(p, "uShine"), P.shine);
+    gl.bindVertexArray(this.hairVao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, totalPts - 1);
+    gl.bindVertexArray(null);
+  }
+}
+function headToWorld(R, c) {
+  const ex = c[0] - PVX, ey = c[1] - PVY, ez = c[2] - PVZ;
+  return [PVX + R[0] * ex + R[3] * ey + R[6] * ez, PVY + R[1] * ex + R[4] * ey + R[7] * ez, PVZ + R[2] * ex + R[5] * ey + R[8] * ez];
+}
+
+// =====================================================================
+// Control panel
+// =====================================================================
+// [key, label, min, max, step, format, effect]. effect: "rest" reshapes live, "build" rebuilds on release.
+const SECTIONS = [
+  ["Hair type", [{ seg: "type", options: ["Straight", "Wavy", "Curly", "Coily"] }]],
+  ["Shape", [
+    ["lengthCm", "Length", 3, 90, 1, v => v.toFixed(0) + " cm", "rest"],
+    ["lengthVar", "Length variation", 0, 0.8, 0.01, v => v.toFixed(2), "rest"],
+    ["curlRadiusMm", "Curl size", 0, 30, 0.5, v => v.toFixed(1) + " mm", "rest"],
+    ["curlPitchMm", "Curl spacing", 6, 150, 1, v => v.toFixed(0) + " mm", "rest"],
+    ["frizz", "Frizz", 0, 1, 0.01, v => v.toFixed(2), "rest"],
+    ["comb", "Comb back", 0, 1, 0.01, v => v.toFixed(2), "rest"],
+    ["strands", "Strands", 500, 8000, 100, v => v.toFixed(0), "build"],
+    ["points", "Points / strand", 8, 28, 1, v => v.toFixed(0), "build"],
+  ]],
+  ["Physics", [
+    ["gravity", "Gravity", -5, 30, 0.1, v => v.toFixed(1) + " m/s²"],
+    ["stiffness", "Stiffness", 0, 1, 0.01, v => v.toFixed(2)],
+    ["hold", "Style hold", 0, 1, 0.01, v => v.toFixed(2), "rest"],
+    ["airDrag", "Air drag", 0, 10, 0.1, v => v.toFixed(1)],
+    ["cohesion", "Cohesion", 0, 1, 0.01, v => v.toFixed(2)],
+    ["volume", "Volume", 0, 1, 0.01, v => v.toFixed(2)],
+  ]],
+  ["Wind", [
+    ["windSpeed", "Speed", 0, 20, 0.1, v => v.toFixed(1) + " m/s"],
+    ["windDirDeg", "Direction", 0, 360, 1, v => v.toFixed(0) + "°"],
+    ["turbulence", "Turbulence", 0, 1, 0.01, v => v.toFixed(2)],
+  ]],
+  ["Head motion", [
+    { seg: "motion", options: ["Still", "Turn", "Nod", "Shake"] },
+    ["motionSpeed", "Motion speed", 0.2, 3, 0.1, v => v.toFixed(1) + "×"],
+  ]],
+  ["Look", [
+    { swatches: "color" },
+    ["thicknessMm", "Thickness", 0.2, 2, 0.05, v => v.toFixed(2) + " mm"],
+    ["shine", "Shine", 0, 1.5, 0.01, v => v.toFixed(2)],
+  ]],
+];
+const syncers = [];   // functions that copy P back into the controls
+function syncControls() { for (const f of syncers) f(); }
+
+function buildControls(app) {
+  const host = document.getElementById("controls");
+  host.style.display = "flex"; host.style.flexDirection = "column"; host.style.gap = "16px";
+  const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+  for (const [title, rows] of SECTIONS) {
+    const sec = el("section", {}, el("h2", { textContent: title }));
+    for (const row of rows) {
+      if (Array.isArray(row)) {
+        const [key, label, min, max, step, fmt, effect] = row;
+        const input = el("input", { type: "range", id: "c-" + key, min, max, step });
+        const out = el("output", { htmlFor: input.id });
+        const sync = () => { input.value = P[key]; out.textContent = fmt(+P[key]); };
+        input.addEventListener("input", () => {
+          P[key] = +input.value; out.textContent = fmt(P[key]);
+          if (effect === "rest") app.restChanged();
+        });
+        if (effect === "build") input.addEventListener("change", () => app.reset());
+        syncers.push(sync);
+        sec.append(el("div", { className: "row" }, el("label", { htmlFor: input.id, textContent: label }), input, out));
+      } else if (row.seg) {
+        const buttons = row.options.map((name, i) => {
+          const b = el("button", { type: "button", textContent: name });
+          b.addEventListener("click", () => {
+            P[row.seg] = i;
+            if (row.seg === "type") { Object.assign(P, TYPE_PRESETS[i]); app.restChanged(); }
+            syncControls();
+          });
+          return b;
+        });
+        syncers.push(() => buttons.forEach((b, i) => b.setAttribute("aria-pressed", P[row.seg] === i)));
+        sec.append(el("div", { className: "seg", role: "group", ariaLabel: title }, ...buttons));
+      } else if (row.swatches) {
+        const buttons = HAIR_COLORS.map((c, i) => {
+          const b = el("button", { type: "button", title: COLOR_NAMES[i], ariaLabel: COLOR_NAMES[i] + " hair" });
+          // Stored colours are linear; show them roughly as they appear on screen.
+          b.style.background = `rgb(${c.map(v => Math.round(255 * Math.pow(v, 0.45))).join(",")})`;
+          b.addEventListener("click", () => { P.color = i; syncControls(); });
+          return b;
+        });
+        syncers.push(() => buttons.forEach((b, i) => b.setAttribute("aria-pressed", P.color === i)));
+        sec.append(el("div", { className: "swatches", role: "group", ariaLabel: "Hair colour" }, ...buttons));
+      }
+    }
+    host.append(sec);
+  }
+  const pause = el("button", { type: "button" }), reset = el("button", { type: "button", textContent: "Reset hair" }), defaults = el("button", { type: "button", textContent: "Defaults" });
+  pause.addEventListener("click", () => { app.paused = !app.paused; syncControls(); });
+  reset.addEventListener("click", () => app.reset(true));
+  defaults.addEventListener("click", () => { Object.assign(P, DEFAULTS); app.reset(true); syncControls(); });
+  syncers.push(() => { pause.textContent = app.paused ? "Resume" : "Pause"; });
+  host.append(el("div", { className: "seg" }, reset, pause, defaults));
+  syncControls();
+}
+
+// =====================================================================
+// App
+// =====================================================================
+// Physics workers: each simulates its own share of the strands, so the page can afford
+// several times more hair than one thread could. They run the same source as this page.
+const WORKER_MAIN = `
+const sim = new HairSim();
+let s0 = 0, s1 = 0;
+onmessage = (e) => {
+  const m = e.data;
+  Object.assign(P, m.P);
+  if (m.cmd === "rebuild") {
+    s0 = m.s0; s1 = m.s1;
+    sim.rebuild(m.yaw, m.pitch);
+    // Let the hair fall into place (no wind, no hair-hair forces yet).
+    const wind = P.windSpeed; P.windSpeed = 0;
+    for (let i = 0; i < 45; i++) sim.simulate(m.dt, m.yaw, m.pitch, m.yaw, m.pitch, s0, s1, false);
+    P.windSpeed = wind;
+  } else {
+    if (m.restDirty) sim.updateRestShape();
+    sim.rho = m.rho; sim.mx = m.mx; sim.my = m.my; sim.mz = m.mz;
+    sim.gridMin = m.gridMin; sim.cell = m.cell; sim.rhoRef = m.rhoRef;
+    sim.simulate(m.dt, m.yaw0, m.pitch0, m.yaw1, m.pitch1, s0, s1, true);
+  }
+  const a = s0 * sim.K * 3, b = s1 * sim.K * 3;
+  const pos = new Float32Array(sim.pos.subarray(a, b)), prev = new Float32Array(sim.prev.subarray(a, b));
+  postMessage({ s0, pos, prev }, [pos.buffer, prev.buffer]);
+};`;
+function makeWorkers() {
+  const count = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 4) - 2));
+  const workers = [];
+  try {
+    const url = URL.createObjectURL(new Blob([document.getElementById("sim-src").textContent, WORKER_MAIN], { type: "text/javascript" }));
+    for (let i = 0; i < count; i++) workers.push(new Worker(url));
+  } catch (e) {
+    for (const w of workers) w.terminate();
+    return [];   // no workers here: the page simulates on its own thread instead
+  }
+  return workers;
+}
+
+function start(saved) {
+  const canvas = document.getElementById("gl");
+  const gl = canvas.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: false });
+  if (!gl) { document.getElementById("error").style.display = "grid"; return; }
+  let renderer;
+  try { renderer = new Renderer(gl); }
+  catch (e) { const box = document.getElementById("error"); box.textContent = "The 3D view could not start: " + e.message; box.style.display = "grid"; return; }
+
+  let workers = makeWorkers();
+  // Start with as much hair as this device can probably move at full speed.
+  DEFAULTS.strands = workers.length ? Math.min(5000, 1000 + 800 * workers.length) : 1800;
+  DEFAULTS.points = workers.length ? 16 : 14;
+  Object.assign(P, DEFAULTS);
+  // Restore settings kept across a page update.
+  if (saved && saved.P) for (const k in DEFAULTS) if (typeof saved.P[k] === "number") P[k] = saved.P[k];
+  const cam = Object.assign({ yaw: 0.55, pitch: 0.12, dist: 1.05, target: [0, -0.09, 0] }, saved && saved.cam);
+  self.claude?.hot?.snapshot(() => ({ P: Object.assign({}, P), cam: { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist } }));
+
+  const DT = 1 / 60;
+  let busy = 0;              // workers still computing
+  let pendingReset = true;   // rebuild the hair at the next opportunity
+  let restDirty = false;     // workers must recompute rest shapes before their next step
+  let nextSim = null;        // hair being rebuilt; shown once the workers have settled it
+  let nextPose = null;       // head pose the step in flight will end at
+  let sentAt = 0, simMs = 0, tuned = !!(saved && saved.P), stepsDone = 0;
+
+  const app = {
+    sim: null, paused: false,
+    headYaw: 0, headPitch: 0, manualYaw: 0, manualPitch: 0, motionT: 0,
+    reset(recenterHead) {
+      if (recenterHead) this.manualYaw = this.manualPitch = 0;
+      pendingReset = true;
+    },
+    // A shape slider moved: the live hair grows / curls into the new rest shape.
+    restChanged() {
+      if (this.sim) this.sim.updateRestShape();
+      restDirty = true;
+    },
+  };
+
+  function finishStep() {
+    if (nextSim) { app.sim = nextSim; nextSim = null; }
+    if (nextPose) { app.headYaw = nextPose[0]; app.headPitch = nextPose[1]; nextPose = null; stepsDone++; }
+    app.sim.buildGrid(DT / SUBSTEPS);
+    simMs += (performance.now() - sentAt - simMs) * 0.1;
+  }
+  for (const w of workers) {
+    w.onmessage = (e) => {
+      const m = e.data, target = nextSim || app.sim, o = m.s0 * target.K * 3;
+      target.pos.set(m.pos, o); target.prev.set(m.prev, o);
+      if (--busy === 0) finishStep();
+    };
+    w.onerror = () => {   // fall back to simulating on this thread
+      for (const x of workers) x.terminate();
+      workers = []; busy = 0; nextSim = null; nextPose = null; pendingReset = true;
+    };
+  }
+
+  function rebuild() {
+    const sim = new HairSim();
+    sim.rebuild(app.headYaw, app.headPitch);
+    restDirty = false;
+    sentAt = performance.now();
+    if (!workers.length) {
+      const wind = P.windSpeed; P.windSpeed = 0;
+      for (let i = 0; i < 45; i++) sim.step(DT, app.headYaw, app.headPitch, app.headYaw, app.headPitch);
+      P.windSpeed = wind;
+      sim.buildGrid(DT / SUBSTEPS);
+      app.sim = sim;
+      return;
+    }
+    nextSim = sim;
+    busy = workers.length;
+    workers.forEach((w, i) => w.postMessage({
+      cmd: "rebuild", P: Object.assign({}, P), yaw: app.headYaw, pitch: app.headPitch, dt: DT,
+      s0: Math.floor(sim.N * i / workers.length), s1: Math.floor(sim.N * (i + 1) / workers.length),
+    }));
+  }
+
+  function stepOnce() {
+    app.motionT += DT * P.motionSpeed;
+    let yaw = app.manualYaw, pitch = app.manualPitch;
+    if (P.motion === 1) yaw += 0.9 * Math.sin(app.motionT * 1.3);
+    if (P.motion === 2) pitch += 0.38 * Math.sin(app.motionT * 2.2);
+    if (P.motion === 3) yaw += 0.45 * Math.sin(app.motionT * 5.5);
+    // Ease toward the target so grabbing the head never teleports it.
+    const newYaw = app.headYaw + (yaw - app.headYaw) * 0.25, newPitch = app.headPitch + (pitch - app.headPitch) * 0.25;
+    const sim = app.sim;
+    sentAt = performance.now();
+    if (!workers.length) {
+      if (restDirty) restDirty = false;   // already applied to this sim in restChanged()
+      sim.simulate(DT, app.headYaw, app.headPitch, newYaw, newPitch, 0, sim.N, true);
+      nextPose = [newYaw, newPitch];
+      finishStep();
+      return;
+    }
+    nextPose = [newYaw, newPitch];
+    busy = workers.length;
+    for (const w of workers) {
+      const rho = sim.rho.slice(), mx = sim.mx.slice(), my = sim.my.slice(), mz = sim.mz.slice();
+      w.postMessage({
+        cmd: "step", P: Object.assign({}, P), restDirty, dt: DT,
+        yaw0: app.headYaw, pitch0: app.headPitch, yaw1: newYaw, pitch1: newPitch,
+        rho, mx, my, mz, gridMin: sim.gridMin, cell: sim.cell, rhoRef: sim.rhoRef,
+      }, [rho.buffer, mx.buffer, my.buffer, mz.buffer]);
+    }
+    restDirty = false;
+  }
+
+  buildControls(app);
+
+  // --- Pointer input: orbit, zoom, and grabbing the head ---
+  const pointers = new Map();
+  let pinchDist = 0;
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); pinchDist = 0; });
+  const release = e => { pointers.delete(e.pointerId); pinchDist = 0; };
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("pointermove", e => {
+    const last = pointers.get(e.pointerId);
+    if (!last) return;
+    const dx = e.clientX - last[0], dy = e.clientY - last[1];
+    last[0] = e.clientX; last[1] = e.clientY;
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      if (pinchDist > 0) cam.dist = Math.min(3.5, Math.max(0.35, cam.dist * pinchDist / d));
+      pinchDist = d;
+    } else if ((e.buttons & 2) || e.shiftKey) {
+      app.manualYaw = Math.min(1.4, Math.max(-1.4, app.manualYaw + dx * 0.008));
+      app.manualPitch = Math.min(0.7, Math.max(-0.6, app.manualPitch + dy * 0.006));
+    } else {
+      cam.yaw -= dx * 0.008;
+      cam.pitch = Math.min(1.4, Math.max(-1.2, cam.pitch + dy * 0.006));
+    }
+  });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    cam.dist = Math.min(3.5, Math.max(0.35, cam.dist * Math.exp(e.deltaY * 0.0012)));
+  }, { passive: false });
+  addEventListener("keydown", e => {
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLButtonElement) return;
+    if (e.code === "Space") { e.preventDefault(); app.paused = !app.paused; syncControls(); }
+    else if (e.key === "r" || e.key === "R") app.reset(true);
+  });
+
+  // --- Main loop (fixed physics time step) ---
+  const stats = document.getElementById("stats"), R = new Float32Array(9);
+  let last = performance.now(), acc = 0, fps = 60, frame = 0;
+  function tick(now) {
+    requestAnimationFrame(tick);
+    const frameSec = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    fps += (1 / Math.max(frameSec, 1e-4) - fps) * 0.05;
+    acc = Math.min(acc + frameSec, 2 * DT);
+    // One step is in flight at a time; a new one starts once the last has come back.
+    for (let n = 0; n < 2 && busy === 0; n++) {
+      if (pendingReset) { pendingReset = false; rebuild(); }
+      else if (app.sim && !app.paused && acc >= DT * 0.999) { acc -= DT; stepOnce(); }
+      else break;
+    }
+    // If this device cannot keep up, drop to a strand count it can (once, shortly after loading).
+    if (!tuned && stepsDone === 150) {
+      tuned = true;
+      if (simMs > 15) {
+        P.strands = Math.max(600, Math.round(P.strands * 11 / simMs / 100) * 100);
+        syncControls(); app.reset();
+      }
+    }
+    if (!app.sim) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(2, Math.round(canvas.clientWidth * dpr)), h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    renderer.draw(app.sim, cam, rotYawPitch(app.headYaw, app.headPitch, R), w, h);
+    if (++frame % 15 === 0)
+      stats.textContent = `${fps.toFixed(0)} fps · physics ${simMs.toFixed(1)} ms · ${app.sim.N} strands × ${app.sim.K} points`;
+  }
+  requestAnimationFrame(tick);
+  window.hairApp = app;
+}
+
+if (self.claude?.hot?.ready) self.claude.hot.ready(start); else start(self.claude?.hot?.data ?? {});
+</script>
+</body>
+</html>
