@@ -3,6 +3,8 @@
 A real-time 3D hair simulation in C++: a mannequin head with thousands of simulated
 strands, and a control panel to change the hair and the physics while it runs.
 
+**Live demo:** https://aselvais.github.io/hair-simulation/
+
 ![Curly hair while the head turns](docs/curly.png)
 
 ## Build and run (macOS)
