@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Robot Rumble</title>
+<meta name="description" content="A 3D fighting game between two robots with simulated hair, in C++ and WebAssembly.">
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #140a1c; overflow: hidden; overscroll-behavior: none; }
+  body { font-family: "Futura-CondensedExtraBold", Impact, "Arial Narrow", system-ui, sans-serif; color: #fff;
+         -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+  #cover { position: fixed; inset: 0; z-index: 2; display: grid; place-items: center; text-align: center;
+           background: linear-gradient(#140a1ccc, #140a1c88 45%, #140a1cee), url(../docs/fight.png) center / cover #140a1c; }
+  h1 { margin: 0; font-size: clamp(44px, 11vw, 130px); line-height: 1; font-weight: normal; letter-spacing: .01em;
+       transform: skewX(-9deg); text-shadow: 0 5px 0 #140a1c, 0 0 40px #140a1c; }
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; }
+  #go { margin: 30px 0 20px; padding: 12px 46px; font-size: 34px; transform: skewX(-9deg);
+        background: linear-gradient(90deg, #d91a1f, #ff7a1f); }
+  #go:disabled { background: #4b3a57; cursor: default; }
+  #go:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+  #note { font: 15px/1.5 system-ui, sans-serif; max-width: 34em; margin: 0 auto; padding: 0 20px; min-height: 3em; text-shadow: 0 1px 4px #000; }
+  #note a { color: #ffcc4d; }
+  #touch { position: fixed; inset: auto 0 0; z-index: 1; display: none; pointer-events: none; height: 0; }
+  #touch.on { display: block; }
+  #touch > * { position: absolute; pointer-events: auto; touch-action: none; border-radius: 50%;
+               background: #ffffff24; border: 2px solid #ffffff66; box-sizing: border-box; }
+  #pad { left: calc(18px + env(safe-area-inset-left)); bottom: 22px; width: 136px; height: 136px; }
+  #pad i { position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px; border-radius: 50%; background: #ffffff80; pointer-events: none; }
+  #touch button { width: 58px; height: 58px; font-size: 14px; padding: 0; }
+  #touch button.down { background: #ff7a1fcc; }
+  #touch button.small { width: auto; height: 34px; border-radius: 17px; padding: 0 14px; font-size: 13px; }
+  #turn { display: none; position: fixed; inset: 0 0 auto; z-index: 1; padding: 14px; text-align: center; background: #140a1ccc; }
+  @media (orientation: portrait) and (pointer: coarse) { #turn { display: block; } }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" aria-label="Robot Rumble game"></canvas>
+<div id="turn">TURN YOUR PHONE SIDEWAYS TO FIGHT</div>
+<div id="touch">
+  <div id="pad"><i></i></div>
+  <button data-k="KeyF" style="right:150px;bottom:92px">PUNCH</button>
+  <button data-k="KeyG" style="right:84px;bottom:112px">HEAVY</button>
+  <button data-k="KeyV" style="right:150px;bottom:24px">KICK</button>
+  <button data-k="KeyB" style="right:84px;bottom:44px">HEAVY</button>
+  <button data-k="KeyH" style="right:16px;bottom:78px">SPECIAL</button>
+  <button data-k="Enter" class="small" style="left:calc(50% + 6px);bottom:14px">OK</button>
+  <button data-k="Escape" class="small" style="right:calc(50% + 6px);bottom:14px">PAUSE</button>
+</div>
+<div id="cover"><div>
+  <h1>ROBOT RUMBLE</h1>
+  <button id="go" disabled>LOADING</button>
+  <p id="note" role="status">Two robots, one rooftop, simulated hair. Sound on is best.</p>
+</div></div>
+<script>
+const $ = s => document.querySelector(s), go = $('#go'), note = $('#note'), canvas = $('#canvas');
+const fail = m => { $('#cover').style.display = 'grid'; go.style.display = 'none'; note.textContent = m; };
+
+// Threads need cross-origin isolation; isolate.js provides it from the second load on.
+async function isolated() {
+  if (crossOriginIsolated) { sessionStorage.removeItem('rr-reload'); return true; }
+  if (!isSecureContext || !navigator.serviceWorker || sessionStorage.getItem('rr-reload')) return false;
+  try {
+    await navigator.serviceWorker.register('isolate.js');
+    await Promise.race([navigator.serviceWorker.ready, new Promise((_, no) => setTimeout(no, 4000))]);
+    sessionStorage.setItem('rr-reload', '1');
+    location.reload();
+    return new Promise(() => {});
+  } catch { return false; }
+}
+
+async function boot() {
+  if (location.protocol === 'file:') return fail('This page needs a web server: run "python3 -m http.server" in the project folder and open http://localhost:8000/fight/');
+  if (!document.createElement('canvas').getContext('webgl2')) return fail('This game needs WebGL 2, which this browser does not offer.');
+  const threads = !new URLSearchParams(location.search).has('single') && await isolated();
+  const name = threads ? 'robotrumble' : 'robotrumble-single';
+  await new Promise((ok, no) => { const s = document.createElement('script'); s.src = name + '.js'; s.onload = ok; s.onerror = () => no(Error('Could not download the game')); document.head.append(s); });
+  let lastError = '';
+  const game = await RobotRumble({canvas, printErr: t => { lastError = t; console.warn(t); }, onAbort: () => fail('The game stopped: ' + (lastError || 'out of memory') + '. Reload to try again.')});
+  go.disabled = false;
+  go.textContent = 'PLAY';
+  go.focus();
+  go.onclick = async () => {
+    go.disabled = true;
+    go.textContent = 'BUILDING ROBOTS';
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 30)));   // let the label show first
+    const t = performance.now();
+    const code = game.callMain((new URLSearchParams(location.search).get('args') || '').split(' ').filter(Boolean));   // e.g. ?args=--bench
+    console.log(`${name}: ready in ${Math.round(performance.now() - t)} ms`);
+    if (code) return fail('The game could not start: ' + lastError);
+    $('#cover').style.display = 'none';
+    if (matchMedia('(pointer: coarse)').matches) $('#touch').classList.add('on');
+    canvas.focus();
+  };
+}
+boot().catch(e => fail('The game could not load: ' + (e && e.message || e)));
+
+// Touch controls press the same keys as player 1's keyboard.
+const names = {Enter: 'Enter', Escape: 'Escape'};
+const key = (code, down) => window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', {code, key: names[code] || code.slice(3).toLowerCase(), bubbles: true, cancelable: true}));
+for (const b of document.querySelectorAll('#touch button')) {
+  const set = on => e => { e.preventDefault(); if (b.classList.contains('down') === on) return; b.classList.toggle('down', on); key(b.dataset.k, on); };
+  b.addEventListener('pointerdown', set(true));
+  for (const t of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(t, set(false));
+}
+const pad = $('#pad'), held = {KeyW: false, KeyA: false, KeyS: false, KeyD: false};
+function steer(x, y) {
+  const far = Math.hypot(x, y) > 0.28, a = Math.atan2(y, x), near = t => far && Math.cos(a - t) > 0.42;
+  const want = {KeyD: near(0), KeyS: near(Math.PI / 2), KeyA: near(Math.PI), KeyW: near(-Math.PI / 2)};
+  for (const k in want) if (want[k] !== held[k]) key(k, held[k] = want[k]);
+  const l = Math.max(1, Math.hypot(x, y));
+  pad.firstElementChild.style.transform = `translate(${x / l * 42}px, ${y / l * 42}px)`;
+}
+const move = e => { const r = pad.getBoundingClientRect(); steer((e.clientX - r.left) / r.width * 2 - 1, (e.clientY - r.top) / r.height * 2 - 1); };
+pad.addEventListener('pointerdown', e => { e.preventDefault(); pad.setPointerCapture(e.pointerId); move(e); });
+pad.addEventListener('pointermove', e => { if (pad.hasPointerCapture(e.pointerId)) move(e); });
+for (const t of ['pointerup', 'pointercancel']) pad.addEventListener(t, () => steer(0, 0));
+</script>
+</body>
+</html>

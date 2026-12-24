@@ -5,6 +5,8 @@ strands, and a control panel to change the hair and the physics while it runs.
 
 **Live demo:** https://aselvais.github.io/hair-simulation/
 
+**Play Robot Rumble**, the fighting game made with it: https://aselvais.github.io/hair-simulation/fight/
+
 ![Curly hair while the head turns](docs/curly.png)
 
 ## Build and run (macOS)
@@ -38,6 +40,63 @@ Panel sections:
 - **Head motion** – turn, nod or shake automatically.
 - **Look** – colour, strand thickness, shine.
 
+## Robot Rumble: the fighting game
+
+![Volta's energy blast hits Kagura](docs/fight.png)
+
+A 3D one-on-one fighting game built on the same hair physics. Two robots, KAGURA (long loose hair)
+and VOLTA (ponytail), fight best-of-three rounds in a rooftop shrine. Play against the computer
+(easy / normal / hard), against a friend, or watch the computer play itself.
+
+Play it [in the browser](https://aselvais.github.io/hair-simulation/fight/), or build the macOS app:
+
+```bash
+make fight
+```
+
+| | Player 1 | Player 2 (also works for player 1 when solo) | Gamepad |
+| --- | --- | --- | --- |
+| Move, jump, crouch | W A S D | Arrows | D-pad / left stick |
+| Light / heavy punch | F / G | K / L | X / Y |
+| Light / heavy kick | V / B | , / . | A / B |
+| Special | H | ; | Shoulder buttons |
+
+Keys are physical positions, shown here for QWERTY; the title screen shows the names on your keyboard.
+
+- **Block** – hold away from the opponent; add down against low attacks. Jump attacks must be blocked standing.
+- **Dash** – tap forward or back twice.
+- **Energy blast** – down, forward + punch, or Special.
+- **Rising uppercut** – forward, down, forward + punch, or forward + Special.
+- **Spin kick** – down, back + kick, or back + Special.
+- **Combos** – a normal attack that connects can be cancelled into any special.
+- Esc pauses and lists the moves, M mutes, F11 toggles full screen.
+
+The code is in `game/`:
+
+- `fight.*` – the rules: moves, hits, blocking, rounds and the computer player. No graphics.
+- `skeleton.*` – poses solved with inverse kinematics; also the shapes the hair collides with.
+- `robot.*`, `stage.*`, `mesh.*` – the fighters and the arena, generated in code. There are no asset files.
+- `gfx.*`, `effects.*`, `hud.*` – OpenGL 4.1 renderer, particles, overlay. `audio.*` – synthesised sound and music.
+- `make test` checks the rules with scripted inputs; `./robotrumble --simtest 100 2` plays 100 computer matches
+  without a window; `--shot out.bmp --frames 300 --players 0` saves a screenshot.
+
+### In the browser
+
+`fight/` is the same C++ code compiled to WebAssembly and WebGL 2, with on-screen controls on touch screens.
+
+```bash
+make web-fight
+python3 -m http.server      # then open http://localhost:8000/fight/
+```
+
+- It is built twice: `robotrumble.*` uses threads, `robotrumble-single.*` is the fallback with less hair.
+  `?single` in the address forces the fallback; `?args=--bench` passes options to the game.
+- Threads need two response headers that GitHub Pages cannot send. `fight/isolate.js`, a service worker,
+  adds them, so the page reloads itself once on the first visit.
+- Compared with the app, the web version has less hair and coarser robot meshes, to suit slower graphics.
+- `game/gl.h` adapts the shaders to WebGL; `src/parallel.h` holds the thread pool. `fight/index.html` is
+  written by hand, the other `robotrumble*` files are generated.
+
 ## How it works
 
 - `src/hair_sim.*` – the physics. Each strand is a chain of particles moved with Verlet integration
@@ -51,11 +110,11 @@ Panel sections:
 - `src/ui.*` – a small immediate-mode panel; text is rasterised with CoreText.
 - `src/main.cpp` – window, input, main loop.
 
-The window, text and OpenGL setup are macOS-specific.
+The window, text and OpenGL setup of the native apps are macOS-specific.
 
 ## Web version
 
-`web/index.html` is the same simulation for the browser, as one self-contained page
+`web/index.html` is the hair simulation (not the game) for the browser, as one self-contained page
 (no server needed — open the file, or host it anywhere).
 
 ```bash

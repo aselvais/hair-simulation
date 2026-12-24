@@ -10,6 +10,7 @@
 //   4. Collision with the head, neck and shoulders.
 #pragma once
 #include <vector>
+#include "head.h"
 #include "math3d.h"
 
 enum HairType { Straight = 0, Wavy = 1, Curly = 2, Coily = 3 };
@@ -23,8 +24,11 @@ struct HairParams {
     float curlPitchMm = 75.0f;   // distance between waves / curl turns
     float frizz = 0.25f;         // per-strand irregularity
     float comb = 0.8f;           // 0 = roots stick straight out, 1 = combed flat down and back
+    float sweep = 0.0f;          // extra pull toward the back of the head, keeps long hair off the front
     int strands = 6000;
     int points = 18;             // particles per strand
+    bool ponytail = false;       // gather the hair at `tie`; lengthCm is then the tail length
+    Vec3 tie{0.0f, 0.085f, -0.125f};  // head-local
 
     // Physics
     float gravity = 9.81f;       // m/s^2, downward
@@ -42,10 +46,31 @@ struct HairParams {
     float turbulence = 0.5f;     // 0..1
 };
 
+// Where the head is: world = R * local + t.
+struct HeadPose {
+    Mat3 R;
+    Vec3 t;
+    HeadPose() = default;
+    HeadPose(const Mat3& r, Vec3 t_) : R(r), t(t_) {}
+    explicit HeadPose(const Mat3& r) : R(r), t(head::pivot - r * head::pivot) {}  // mannequin: turns on its neck
+    Vec3 toWorld(Vec3 l) const { return R * l + t; }
+    Vec3 toLocal(Vec3 w) const { return R.tmul(w - t); }
+};
+
+struct HairCapsule { Vec3 a, b; float r; };
+
+// A moving character: a free head plus capsules (world space) the hair must stay out of.
+// Replaces the mannequin's fixed neck and shoulders.
+struct HairBody {
+    HeadPose head;
+    std::vector<HairCapsule> capsules;
+};
+
 struct Strand {
     Vec3 root;      // on the scalp, head-local
     Vec3 n;         // scalp normal
     int clump = 0;
+    int pinned = 2; // how many particles are fixed to the head, counted from the root
     float rLen = 0, rLayer = 0, rPhase = 0, rShade = 0, rA = 0, rB = 0;  // per-strand randoms
 };
 
@@ -71,6 +96,12 @@ public:
     // Advances by dt while the head rotates from (yaw0, pitch0) to (yaw1, pitch1).
     void step(const HairParams& p, float dt, float yaw0, float pitch0, float yaw1, float pitch1);
 
+    // Same, for hair worn by a moving character. Both bodies must list the same capsules.
+    void rebuild(const HairParams& p, const HeadPose& pose);
+    void step(const HairParams& p, float dt, const HairBody& from, const HairBody& to);
+    // Carries the hair along rigidly, for when a character jumps to a new place.
+    void teleport(const HeadPose& from, const HeadPose& to);
+
     // The two halves of step(), exposed so the web build can spread strands over several
     // workers: one instance builds the grid, each worker simulates its own range of strands.
     void buildGrid(float h);  // h = dt / substeps
@@ -89,5 +120,8 @@ private:
 
     void syncSubstep(float h);
     void applyGrid(int strand, const HairParams& p, float h, float dt);
-    void substep(int strand, const HairParams& p, const Mat3& R, float h, float t);
+    // body == nullptr means the mannequin.
+    void substep(int strand, const HairParams& p, const HeadPose& H, const HairBody* body, float h, float t);
+    void run(const HairParams& p, float dt, const std::vector<HairBody>& poses, bool mannequin, int first, int last,
+             bool useGrid);
 };

@@ -49,15 +49,19 @@ inline bool pushCapsule(Vec3& q, Vec3 a, Vec3 b, float r) {
 }
 
 // Pushes p out of the mannequin. m is a per-strand margin so strands stack in layers.
-inline bool collide(Vec3& p, const Mat3& R, float m) {
+inline bool collide(Vec3& p, const HeadPose& H, const HairBody* body, float m) {
     bool hit = false;
-    Vec3 q = head::toLocal(R, p);
+    Vec3 q = H.toLocal(p);
     Vec3 mr{m, m, m};
     bool h = pushEllipsoid(q, head::cranC, head::cranR + mr);
     h |= pushSphere(q, head::jawC, head::jawR + m);
     if (h) {
-        p = head::toWorld(R, q);
+        p = H.toWorld(q);
         hit = true;
+    }
+    if (body) {
+        for (const HairCapsule& c : body->capsules) hit |= pushCapsule(p, c.a, c.b, c.r + m);
+        return hit;
     }
     if (p.y < -0.05f) {
         hit |= pushCapsule(p, head::neckA, head::neckB, head::neckR + m);
@@ -66,9 +70,51 @@ inline bool collide(Vec3& p, const Mat3& R, float m) {
     return hit;
 }
 
+// Rest pose of a ponytail strand: over the scalp to the tie, then out and down in a tail.
+// Everything up to the tie is pinned to the head.
+void ponytailRest(const HairParams& P, Strand& st, float phase, int K, Vec3* rest) {
+    Vec3 d0 = normalize(Vec3(st.root.x / head::cranR.x, st.root.y / head::cranR.y, st.root.z / head::cranR.z));
+    Vec3 d1 = normalize(Vec3(P.tie.x / head::cranR.x, P.tie.y / head::cranR.y, P.tie.z / head::cranR.z));
+    float om = std::acos(clampf(dot(d0, d1), -0.999f, 0.999f)), so = std::sin(om);
+    float scalpLen = om * 0.108f + 0.015f;
+    float tail = P.lengthCm * 0.01f * (1.0f - P.lengthVar * st.rLen);
+    float Ls = scalpLen + tail;
+    float ang = st.rA * 6.2832f, rad = std::sqrt(st.rB);
+    float cx = std::cos(ang) * rad, cy = std::sin(ang) * rad;  // place in the tail's cross-section
+    const float amp = P.curlRadiusMm * 0.001f, pitch = std::max(P.curlPitchMm * 0.001f, 1e-3f);
+    st.pinned = 2;
+    for (int i = 0; i < K; ++i) {
+        float s = Ls * i / (K - 1);
+        if (s <= scalpLen) {
+            float u = s / scalpLen;
+            Vec3 d = (d0 * std::sin((1 - u) * om) + d1 * std::sin(u * om)) / so;
+            Vec3 onHead = head::cranC + mulc(d, head::cranR) * (1.0f + (0.02f + 0.05f * st.rLayer) * smoothstep(0, 0.3f, u));
+            Vec3 atTie = P.tie + Vec3(cx, cy, 0) * 0.011f;
+            rest[i] = onHead + (atTie - onHead) * smoothstep(0.72f, 1.0f, u);
+        } else {
+            float a = s - scalpLen;
+            // Leaves the tie going up and back, then bends over and hangs.
+            const float turn = 0.10f;
+            float th = 0.75f - 2.2f * std::min(a / turn, 1.0f) * 0.5f;
+            Vec3 mid = Vec3(0, std::sin(0.75f), -std::cos(0.75f)) * 0.5f + Vec3(0, std::sin(th), -std::cos(th)) * 0.5f;
+            Vec3 end{0, std::sin(-0.35f), -std::cos(-0.35f)};
+            Vec3 c = P.tie + mid * std::min(a, turn) + end * std::max(a - turn, 0.0f);
+            float spread = lerpf(0.011f, 0.045f, smoothstep(0.0f, 0.16f, a)) * (1.0f - 0.5f * smoothstep(0.6f, 1.0f, a / tail));
+            float w = amp * smoothstep(0.0f, 0.08f, a) * std::sin(6.2832f * a / pitch + phase);
+            float j = P.frizz * 0.006f * std::sin(a * (30 + 40 * st.rA) + st.rPhase * 6.2832f);
+            rest[i] = c + Vec3(cx * spread + w, cy * spread + 0.4f * w + j, j);
+        }
+        if (s <= scalpLen + 0.012f && i < K - 4) st.pinned = std::max(2, i + 1);
+    }
+}
+
 }  // namespace
 
 void HairSim::rebuild(const HairParams& P, float yaw, float pitch) {
+    rebuild(P, HeadPose(rotYawPitch(yaw, pitch)));
+}
+
+void HairSim::rebuild(const HairParams& P, const HeadPose& pose) {
     N = std::max(1, P.strands);
     K = std::max(4, P.points);
     strands.assign(N, Strand{});
@@ -110,9 +156,15 @@ void HairSim::rebuild(const HairParams& P, float yaw, float pitch) {
     d1.assign(total, 0); d2.assign(total, 0); d3.assign(total, 0);
     updateRestShape(P);
 
-    Mat3 R = rotYawPitch(yaw, pitch);
-    for (size_t i = 0; i < total; ++i) pos[i] = prev[i] = head::toWorld(R, restLocal[i]);
+    for (size_t i = 0; i < total; ++i) pos[i] = prev[i] = pose.toWorld(restLocal[i]);
     lastH = 0;
+}
+
+void HairSim::teleport(const HeadPose& from, const HeadPose& to) {
+    for (size_t i = 0; i < pos.size(); ++i) {
+        pos[i] = to.toWorld(from.toLocal(pos[i]));
+        prev[i] = to.toWorld(from.toLocal(prev[i]));
+    }
 }
 
 void HairSim::updateRestShape(const HairParams& P) {
@@ -125,13 +177,14 @@ void HairSim::updateRestShape(const HairParams& P) {
 
     parallelFor(N, [&](int b, int e) {
         for (int s = b; s < e; ++s) {
-            const Strand& st = strands[s];
+            Strand& st = strands[s];
             const Clump& cl = clumps[st.clump];
+            st.pinned = 2;
 
             // Root direction: straight out of the scalp when uncombed; combing lays it
             // along the scalp, flowing down and toward the back of the head.
             // A centre parting sends each half of the head toward its own side.
-            Vec3 flow = Vec3(st.root.x >= 0 ? 0.8f : -0.8f, -0.6f, 0.0f) + back * 0.8f;
+            Vec3 flow = Vec3(st.root.x >= 0 ? 0.8f : -0.8f, -0.6f, 0.0f) + back * (0.8f + P.sweep);
             flow -= st.n * dot(st.n, flow);
             flow = length(flow) > 1e-4f ? normalize(flow) : back;
             float comb = clampf(P.comb, 0.0f, 1.0f);
@@ -151,7 +204,8 @@ void HairSim::updateRestShape(const HairParams& P) {
             float axialRate = helix ? pitch / std::sqrt(circ * circ + pitch * pitch) : 0.96f;
 
             Vec3* rest = &restLocal[(size_t)s * K];
-            for (int i = 0; i < K; ++i) {
+            if (P.ponytail) ponytailRest(P, st, phase, K, rest);
+            for (int i = 0; i < K && !P.ponytail; ++i) {
                 float arc = Ls * i / (K - 1);
                 float ax = arc * axialRate;
                 Vec3 off{};
@@ -235,7 +289,7 @@ void HairSim::applyGrid(int s, const HairParams& P, float h, float dt) {
     const float invCell = 1.0f / cell, invH = 1.0f / h;
     Vec3* x = &pos[(size_t)s * K];
     Vec3* xp = &prev[(size_t)s * K];
-    for (int i = 2; i < K; ++i) {
+    for (int i = strands[s].pinned; i < K; ++i) {
         Vec3 g = (x[i] - gridMin) * invCell;
         int ix = (int)g.x, iy = (int)g.y, iz = (int)g.z;
         if (ix < 1 || iy < 1 || iz < 1 || ix >= G - 2 || iy >= G - 2 || iz >= G - 2) continue;
@@ -269,7 +323,7 @@ void HairSim::applyGrid(int s, const HairParams& P, float h, float dt) {
     }
 }
 
-void HairSim::substep(int s, const HairParams& P, const Mat3& R, float h, float t) {
+void HairSim::substep(int s, const HairParams& P, const HeadPose& H, const HairBody* body, float h, float t) {
     Vec3* x = &pos[(size_t)s * K];
     Vec3* xp = &prev[(size_t)s * K];
     const Vec3* rest = &restLocal[(size_t)s * K];
@@ -279,9 +333,9 @@ void HairSim::substep(int s, const HairParams& P, const Mat3& R, float h, float 
     const Strand& st = strands[s];
     const float margin = 0.0015f + 0.004f * st.rLayer;
 
-    // The first two particles are pinned to the scalp; they set the root direction.
-    x[0] = xp[0] = head::toWorld(R, rest[0]);
-    x[1] = xp[1] = head::toWorld(R, rest[1]);
+    // The first particles (two, unless the hair is tied) are pinned to the scalp; they set the root direction.
+    const int F = st.pinned;
+    for (int i = 0; i < F; ++i) x[i] = xp[i] = H.toWorld(rest[i]);
 
     const float invH = 1.0f / h;
     const Vec3 grav{0.0f, -P.gravity, 0.0f};
@@ -291,7 +345,7 @@ void HairSim::substep(int s, const HairParams& P, const Mat3& R, float h, float 
     const bool windy = P.windSpeed > 1e-3f;
     const float drag = P.airDrag;
 
-    for (int i = 2; i < K; ++i) {
+    for (int i = F; i < K; ++i) {
         Vec3 v = (x[i] - xp[i]) * invH;
         Vec3 air{};
         if (windy) {
@@ -315,7 +369,7 @@ void HairSim::substep(int s, const HairParams& P, const Mat3& R, float h, float 
         float l = length(d);
         if (l < 1e-9f) return;
         float c = (l - restLen) / l * k;
-        if (a < 2) {
+        if (a < F) {
             x[b] -= d * c;
         } else {
             x[a] += d * (c * 0.5f);
@@ -331,27 +385,27 @@ void HairSim::substep(int s, const HairParams& P, const Mat3& R, float h, float 
     const float holdK = hold * hold * 0.3f;
     const float invReach = 1.0f / (0.02f + 0.5f * hold * hold * hold);
     for (int it = 0; it < P.iterations; ++it) {
-        for (int i = 2; i < K; ++i) solve(i - 1, i, a1[i], 1.0f);
+        for (int i = F; i < K; ++i) solve(i - 1, i, a1[i], 1.0f);
         if (kb2 > 0) {
-            for (int i = 2; i < K; ++i) solve(i - 2, i, a2[i], kb2);
-            for (int i = 3; i < K; ++i) solve(i - 3, i, a3[i], kb3);
+            for (int i = F; i < K; ++i) solve(i - 2, i, a2[i], kb2);
+            for (int i = std::max(F, 3); i < K; ++i) solve(i - 3, i, a3[i], kb3);
         }
         if (hold > 0) {
-            for (int i = 2; i < K; ++i) {
+            for (int i = F; i < K; ++i) {
                 // Low hold only styles the first centimetres; high hold freezes the whole strand.
-                float w = holdK * std::exp(-length(rest[i] - rest[0]) * invReach);
-                x[i] += (head::toWorld(R, rest[i]) - x[i]) * w;
+                float w = holdK * std::exp(-length(rest[i] - rest[F - 2]) * invReach);
+                x[i] += (H.toWorld(rest[i]) - x[i]) * w;
             }
         }
-        for (int i = 2; i < K; ++i) collide(x[i], R, margin);
+        for (int i = F; i < K; ++i) collide(x[i], H, body, margin);
     }
 
     // Final passes on segment length only, so hair barely stretches. (Snapping each
     // particle onto its parent instead would be exact, but it pumps energy into the strand.)
     for (int pass = 0; pass < 2; ++pass)
-        for (int i = 2; i < K; ++i) solve(i - 1, i, a1[i], 1.0f);
-    for (int i = 2; i < K; ++i)
-        if (collide(x[i], R, margin)) xp[i] += (x[i] - xp[i]) * 0.25f;  // friction on the skin
+        for (int i = F; i < K; ++i) solve(i - 1, i, a1[i], 1.0f);
+    for (int i = F; i < K; ++i)
+        if (collide(x[i], H, body, margin)) xp[i] += (x[i] - xp[i]) * 0.25f;  // friction on the skin
 }
 
 // Velocity is implicit in (pos - prev); keep it consistent if the substep size changed.
@@ -371,20 +425,46 @@ void HairSim::step(const HairParams& P, float dt, float yaw0, float pitch0, floa
 void HairSim::simulate(const HairParams& P, float dt, float yaw0, float pitch0, float yaw1, float pitch1,
                        int first, int last, bool useGrid) {
     const int S = std::max(1, P.substeps);
-    const float h = dt / S;
-    syncSubstep(h);
-
-    std::vector<Mat3> Rs(S);
+    std::vector<HairBody> poses(S);
     for (int s = 0; s < S; ++s) {
         float a = (s + 1.0f) / S;
-        Rs[s] = rotYawPitch(lerpf(yaw0, yaw1, a), lerpf(pitch0, pitch1, a));
+        poses[s].head = HeadPose(rotYawPitch(lerpf(yaw0, yaw1, a), lerpf(pitch0, pitch1, a)));
     }
+    run(P, dt, poses, true, first, last, useGrid);
+}
 
+void HairSim::step(const HairParams& P, float dt, const HairBody& from, const HairBody& to) {
+    const int S = std::max(1, P.substeps);
+    buildGrid(dt / S);
+    std::vector<HairBody> poses(S, to);
+    for (int s = 0; s < S - 1; ++s) {
+        float a = (s + 1.0f) / S;
+        auto mix = [a](Vec3 u, Vec3 v) { return u + (v - u) * a; };
+        HairBody& b = poses[s];
+        // Blend the axes and square them up again; fine for the small turn within one step.
+        b.head.R.c1 = normalize(mix(from.head.R.c1, to.head.R.c1));
+        b.head.R.c0 = normalize(cross(b.head.R.c1, mix(from.head.R.c2, to.head.R.c2)));
+        b.head.R.c2 = cross(b.head.R.c0, b.head.R.c1);
+        b.head.t = mix(from.head.t, to.head.t);
+        for (size_t i = 0; i < b.capsules.size(); ++i) {
+            b.capsules[i].a = mix(from.capsules[i].a, to.capsules[i].a);
+            b.capsules[i].b = mix(from.capsules[i].b, to.capsules[i].b);
+        }
+    }
+    run(P, dt, poses, false, 0, N, true);
+}
+
+void HairSim::run(const HairParams& P, float dt, const std::vector<HairBody>& poses, bool mannequin, int first,
+                  int last, bool useGrid) {
+    const int S = (int)poses.size();
+    const float h = dt / S;
+    syncSubstep(h);
     const float t0 = time;
     parallelFor(last - first, [&](int b, int e) {
         for (int s = first + b; s < first + e; ++s) {
             if (useGrid) applyGrid(s, P, h, dt);
-            for (int k = 0; k < S; ++k) substep(s, P, Rs[k], h, t0 + k * h);
+            for (int k = 0; k < S; ++k)
+                substep(s, P, poses[k].head, mannequin ? nullptr : &poses[k], h, t0 + k * h);
         }
     });
     time += dt;
